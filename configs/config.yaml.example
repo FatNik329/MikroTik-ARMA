@@ -1,6 +1,11 @@
 # ===================================
 # Основная конфигурация MikroTik-ARMA
 # ===================================
+# Файл предназначен для хранения только основных параметров MikroTik-ARMA
+# 1. Управление конвейером (main_start)
+# 2. Ротация логов (logs_rotate)
+# В данном файле можно хранить параметры остальных модулей проекта. 
+# Однако, для этого реализована отдельная директория configs/modules/*.yaml, где каждый YAML файл - отдельная конфигурация модуля.
 
 # Настройки оркестратора main_start.py
 # ====================================
@@ -89,12 +94,12 @@ main_start:
         sync_slave: "^sync_slave"
     additional:                        ## Дополнительная группа
       patterns:                        ### Паттерн масок скриптов (влияет на очередность исполнения)
-        - "backup_Mikrotik-*.py"       ### Группа выполнится 1-й
-        - "get_IP_Connections-*.py"    ### Группа выполнится 2-й
+        - "backup_Mikrotik.py"       ### Группа выполнится 1-й
+        - "get_IP_Connections.py"    ### Группа выполнится 2-й
         - "yaml_to_txt-*.py"           ### Группа выполнится 3-й
         - "json_to_txt-*.py"           ### ...
         - "ip_analyst-*.py"            
-        - "lm_sensors-*.py"
+        - "lm_sensors.py"
         - "filter_results_dns-*.py"
         - "tld_parser.py"
         - "get_asn_mmdb.py"
@@ -116,7 +121,7 @@ main_start:
         json_to_txt: "^json_to_txt"
         gen_filter_forwarding: "^gen_filter_forwarding"
         ip_comparator: "^ip_comparator" 
-    maintenance:                      ## Техническая группа
+    maintenance:                      ## Обслуживающая группа
       patterns: ["*.py"]
       base_name_patterns:
         logs_rotate: "^logs_rotate"
@@ -126,233 +131,9 @@ main_start:
     - additional   ## 2-я группа
     - maintenance  ## 3-я группа
 
-
-# Настройки скрипта dns_fwd.py
-# ============================
-dns_fwd:
-  data_source: "logs"  # Источник получения данных: logs -> файлы-журналы | metrics -> API
-  metrics:             # Раздел настроек режима 'metrics'
-    url: "http://localhost:8080/api/metrics" # Адрес API
-    auth_user: "myuser"                 # опционально, null - без auth user
-    auth_pass: "mypassword-user"        # опционально, null - без auth pass
-    recent_count: 100                   # Количество последних записей (по умолч. отдаёт dnscrypt-proxy -> 100)
-    timeout: 10                         # время без ответа API
-  jsonl:
-    path_jsonl: "/path/to/example_dns_logs"   # Директория универсальных лог файлов JSONL
-    rate_limit_file: "1d"                     # Обрабатывать файлы за последние N дней
-    timestamp_field: "1h"                     # или null для отключения фильтрации по времени в записях (за последние N часов)
-
-
-  logging:
-    query_log_path: "/path/to/dnscrypt/logs/query.log"  # Основной путь до лог файла DNSCrypt
-    log_level: "INFO"                                   ## DEBUG/INFO/WARNING/ERROR/CRITICAL
-
-  resolver:
-    dns_servers:                 # Список используемых серверов DNS
-      - "127.0.0.1"              # DNSCrypt1 - localhost
-    ip_type:                     # Настройки резолвинга IP
-      ipv4: true                 # Резолвить IPv4 (True/False)
-      ipv6: true                 # Резолвить IPv6 (True/False)
-    ttl_failed_resolve: "1d"     # Период хранения кэша для доменов, которые не отрезолвились (1d/5d/2w/1m:day/week/month)
-    parallel:
-      enabled: false             # Включить параллельную обработку (true/false)
-      max_workers: 5             # Общее число потоков
-      batch_size: 10             # Доменов за раз
-      delay: 0.2                 # Задержка между пачками (сек.)
-    timeout: 3
-
-  storage_raw_data:               # Настройки хранения raw-data
-    retention_days_domain: "14d"  # Количество дней хранить неактивные домены
-    retention_days_ips: "7d"      # Количество дней хранить неактиные (historical) IP доменов
-    backup_files: 2               # Количество backup-копий
-    skip_duplicates: false        # Пропускать дубликаты шаблонов при формировании results-dns.yaml (true - не пропускать/false - пропускать) 
-
-# Настройки скрипта fetch_as_prefixes.py
-# ======================================
-fetch_as_prefixes:
-
-  logging:                  # Настройки логирования
-    log_level: "INFO"      # Уровень детализации логов: DEBUG, INFO, WARNING, ERROR, CRITICAL
-
-  mode: "file"              # Режим работы: "api" или "file"
-  enable_gen_asn_txt: true  # Включает генерацию текстовых ASN файлов
-  path_save_asn_txt:        # Пути сохранения TXT файлов каждого листа
-    ExampleList1: "/path/to/ExampleList1/TXT"
-    ExampleList2: "/path/to/ExampleList2/TXT"
-
-
-  cache_raw_results:        # Настройки кэша
-    ttl: 43200              # Время актуальности кэша (сек.) = 12 час
-
-  settings_api:             # Настройки API получения префиксов ASN
-    delay: 15               # Задержка между запросами
-    max_retries: 2          # Количество запросов при неудачной попытке
-    user_agent: "MikroTik-ARMA - Get-Prefix - example@mail.com" # Настройки HTTP User-Agent. Укажите свои данные.
-
-  source_priority:      # Настройка приоритетов внеших источников
-    - "bgp_tools"       # Первый приоритет
-    - "ripe_stat"       # Второй приоритет
-
-  url_service:     # URL внешних сервисов для получения префиксов - {asn} будет заменён на номер AS без "AS"
-    ripe_stat: "https://stat.ripe.net/data/announced-prefixes/data.json?resource={asn}"
-    bgp_tools: "https://bgp.tools/table.txt"
-
-  ip_type:       # Настройки получаемых префиксов
-    ipv4: true   # true/false получать префиксы IPv4
-    ipv6: false  # true/false получать префиксы IPv6
-
-  storage_raw_data:    # Настройки хранения сырых данных
-    backup_files: 3    # Количество хранимых бэкапов (по умолчанию 3)
-    path_external_data: "/path/to/ARMA/raw-data/ASN-db/prefixes"  # Путь к данным для file режима
-
-    
-# Настройки скрипта converter_addressLists.py
-# ===========================================
-converter_add_list:
-
-  logging:                    # Настройки логирования
-    log_level: "INFO"         ## Уровень детализации логов: DEBUG, INFO, WARNING, ERROR, CRITICAL
-
-  list_name: ["Example Lists1", "..."]  ## Обработка конкретных Address Lists
-  path_to_public_suffix: "raw-data/path/to/public_suffix_list.dat" ## none - не указывать файл (используются заложенные значения из скрипта). Путь до Public Suffix (используется при генерации DNS Forwarders)
-  
-  settings_gen:                # Настройки генерации файлов *.rsc
-    skip_domains: false        ## Пропустить генерацию файлов с доменами (true/false)
-    skip_ips: false            ## Пропустить генерацию файлов с IP на основе доменных имён (true/false)
-    skip_asn: false            ## Пропустить генерацию файлов с AS префиксами (true/false)
-    skip_dnsFWD: false        # Пропустить генерацию файлов с DNS Forwarders (true/false)
-    max_private_components: 2    ### Ограничить количество компонентов до основного суффикса (только для PRIVATE) - при генерации DNS Forwarders файлов
-    merge_private_suffixes: true ### Включить объединение для PRIVATE суффиксов (true/false) - при генерации DNS Forwarders файлов
-
-  cache_sett:                  # Настройки кэша
-    ttl: 7                     ## Время актуальности кэша (дни) = 7 дней
-
-
-# Настройки скрипта sync_master.py
 # ================================
-sync_master:
-
-  logging:                      # Настройки логирования
-    log_level: "INFO"           # Уровень детализации логов: DEBUG, INFO, WARNING, ERROR, CRITICAL
-
-  sett_auth:                    # Настройки аутентификации
-    use_ssl: false              # Использовать SSL/TLS для подключения (true/false). При false данные передаются в открытом виде.
-
-  setting_sync:                 # Раздел настроек синхронизации Master
-    mode: "asn"                 ## Режим синхронизации:
-                                ### domains - домены | ips - IP-адреса | asn - AS-префиксы
-                                ### dom-asn - домены + ASN | ips-asn - IP доменов + ASN | dns-fwd - правила DNS Forwarders
-
-    update_delay: 0.1           ## Задержка между операциями (секунды)
-    batch_size: 3500            ## Пакетная обработка записей (BATCH_SIZE)
-    ipv4_sync: true             ## Включить/отключить синхронизацию IPv4 (True/False)
-    ipv6_sync: true             ## Включить/отключить синхронизацию IPv6 (True/False)
-
-# Настройки скрипта sync_slave.py
-# ===============================
-sync_slave:
-
-  logging:               # Настройки логирования
-    log_level: "DEBUG"   ## Уровень детализации логов: DEBUG, INFO, WARNING, ERROR, CRITICAL
-
-  sett_auth:             # Настройки аутентификации
-    use_ssl: false       ## Использовать SSL/TLS для подключения (true/false). При false данные передаются в открытом виде.
-
-  setting_sync:          # Основные параметры синхронизации
-    timeout: 3           ## Таймаут подключения к устройству (в секундах)
-    update_delay: 1   ## Задержка между операциями (секунды)
-    batсh_size: 1200     ## Пакетная обработка записей (BATCH_SIZE)
-
-  parallel:              # Настройки параллельной обработки
-    enabled: false       ## Включить параллельный режим (true/false)
-    count_slave: 2       ## Максимальное количество одновременно обрабатываемых Slave устройств
-    max_workers: 4       ## Общее количество рабочих потоков для обработки списков
-    batch_size: 100      ## Размер пакета для групповых операций в параллельном режиме
-    delay: 0.3           ## Задержка между пакетами операций в параллельном режиме (в секундах)
-
 # Настройки скрипта logs_rotate.py
 # ================================
 logs_rotate:
-  max_dir_size: 5         # Максимальный размер директории с логами (в МБ)
-  count_arch_logs: 3      # Количество архивов хранения
-
-
-# ===================================================
-# Дополнительные (additional) параметры MikroTik-ARMA
-# ===================================================
-
-# -----------------------------------------------------------------
-# Более приоритетная, чем конфигурация в скриптах - 'DEFAULT_CONFIG'
-# -----------------------------------------------------------------
-
-# Настройка группы скриптов ip_analyst-*.py
-# =========================================
-ip_analyst:
-#--------------
-#ExampleScripts <- 1-й пример скрипта-клиента из scripts/additional/ip_analyst/
-#--------------
-  ExampleScripts: # имя скрипта из scripts/additional/ip_analyst/ip_analyst-ExampleScript.py
-    ip_list_dir: ['raw-data/ExampleList1/DNS/', 'raw-data/ExampleList2/DNS/'] # Входные данные для отбора и фильтрации (поддерживает TXT, JSON, YAML)
-    mapping_file_path: ['raw-data/ASN-db/ip-to-asn.schema.json'] # Путь до схемы файла (маппинг данных) структуры MMDB. Хранится по тому же пути, что MMDB (если скачана через скрипт scripts/additional/utility/get_asn_mmdb.py)
-    dns_file_filter: 'none'  # Входной файл results-dns.yaml для исключения адресов
-    asn_db_file: 'raw-data/ASN-db/ip-to-asn.mmdb' # MMDB база для отбора и обогащения адресов 
-    output_dir: 'output-data/NewExampleList/Custom' # Путь директории для сохранения выходных данных
-    output_filename: 'My-NewExampleList' # Имя используемое для названия файла и формируемого AddressList (RSC)
-
-    prefix_threshold: 3 # Количество IP адресов в префиксе для его агрегации
-    asn_include: 'none' # Фильтрация по ASN (включение). Пример: ['AS12345', 'AS23456']
-    asn_exclude: 'none' # Фильтрация по ASN (исключение). Пример: ['AS12345', 'AS23456']
-    country_include: 'none' # Фильтрация для включения по коду страны. Пример ["AZ", "AM"]
-    country_exclude: 'none' # Фильтрация для ислючения по коду страны. Пример ["AZ", "AM"]
-    remove_last_seen: 100 # Удаляет IP адреса старшее N дней. Работает только с JSON, YAML.
-    report_generation: true  # или false - создает отчет об обработанных данных в отдельном файле
-    prefix_size: 24 # Размер префикса агрегации. Поддерживает от /16 до /32, по умолчанию /24.
-    exclude_non_aggregated_ips: false  # True/False - включить исключение одиночных IP
-
-#---------------
-#ExampleScripts2 <- 2-й пример скрипта-клиента из scripts/additional/ip_analyst/
-#---------------
-   #... Описание параметров ExampleScripts2
-
-# Настройка группы скриптов filter_results_dns-*.py
-# =================================================
-filter_results_dns:
-#--------------
-#ExampleScripts <- 1-й пример скрипта-клиента из scripts/additional/filter_results_dns/
-#--------------
-  ExampleScripts:
-    input_file: 'raw-data/ExampleList/DNS/results-dns.yaml'  # Путь до входящего YAML (results-dns.yaml) для обработки
-    output_file: 'raw-data/ExampleList/DNS/filter-results-dns.yaml' # Путь сохранения обработанного results-dns.yaml
-    domains_catsort: true # true/false. Генерировать дополнительный файл с категоризацией доменов 2-го ур.
-
-#... Дополнительные скрипты дополняются по такому же принципу
-
-# Настройка группы скриптов yaml_to_txt-*.py
-# =================================================
-yaml_to_txt:
-#-----------
-#ExampleList <- 1-й пример скрипта-клиента из scripts/additional/yaml_to_txt
-#-----------
-  ExampleList:
-    yaml_paths: ['raw-data/ExampleList/DNS/results-dns.yaml'] # Входные данные для конвертации
-    output_dir: 'raw-data/NewExampleList/TXT' # Выходные данные после конвертации
-    recursive_search: false # true/false. Рекурсивный поиск
-    type_generation: 'recreation' # Тип генерации: recreation - полностью пересоздаёт TXT файлы /additive - режим дозаписывания, без полного затирания TXT
-
-#... Дополнительные скрипты дополняются по такому же принципу
-
-
-# Настройка группы скриптов json_to_txt-*.py
-# =================================================
-json_to_txt:
-#------------------------
-#ExampleList <- 1-й пример скрипта-клиента из scripts/additional/json_to_txt
-#------------------------
-  ExampleList:
-    json_paths:
-      - 'raw-data/ExampleList/report/ExampleList-report.json'
-#      - 'raw-data/ExampleList2/report/ExampleList-report.json'
-    output_dir: 'raw-data/NewExampleList/TXT/JSON'
-    recursive_search: false
-    type_generation: 'recreation' # Тип генерации: recreation - полностью пересоздаёт TXT файлы /additive - режим дозаписывания, без полного затирания TXT
-
+  max_dir_size: 20         # Максимальный размер директории с логами (в МБ)
+  count_arch_logs: 3       # Количество архивов хранения
