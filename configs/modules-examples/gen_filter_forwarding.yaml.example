@@ -1,0 +1,52 @@
+# Модульный файл конфигурации скрипта gen_filter_forwarding.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+# Путь к JSON отчету (автоматически на основе output_file) (значения true/false)
+json_report: true
+
+# Общие DNS серверы по умолчанию (будут использоваться если не указаны другие в "dns_overrides") (пустое значение [])
+default_dns_servers:
+  - "127.0.0.1"
+
+# Переопределение DNS серверов для категорий/доменов
+# Ключ: категория или домен (например: "ru", "cc", "example.com")
+# Значение: список DNS серверов (или пустое значение {})
+dns_overrides: {}
+# ru:
+#   - "192.168.0.1"
+#   - "192.168.0.100"
+# example.com:
+#   - "9.9.9.9"
+
+# Основная категория для фильтрации (например: "ru", "cc", "org")
+# Если None или пустая строка - обрабатываются все категории
+# Примеры пустого значения:
+# specific_category: null          # явный null
+# specific_category: ~             # тильда = null
+# specific_category:               # пустое значение = null
+# specific_category: []            # пустой список
+# specific_category: ""            # пустая строка
+specific_category:
+  - "Example-Cat1"
+  - "Example-Cat2"
+
+# Конкретный домен для фильтрации (например: "example.com")
+# Используется независимо от категории "specific_category"
+# Пример пустого значения аналогичен параметру "specific_category"
+specific_domain:
+  - "example.com"
+  - "my-domain.net"
+
+# Пути к входным YAML файлам (filter-results-dns-catsort) (абсолютные или относительные)
+input_files:
+  - "raw-data/ExampleList1/DNS/filter-results-dns-catsort.yaml"
+  - "raw-data/ExampleList/DNS/filter-results-dns-catsort.yaml"
+
+# Путь к выходному TXT файлу Forwarding
+output_file: "/etc/dnscrypt-proxy/forwarding-rules.txt"
+
+# "w" - перезаписать файл
+# "a" - добавить в конец файла"
+output_mode: "a"

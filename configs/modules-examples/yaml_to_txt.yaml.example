@@ -1,16 +1,14 @@
-# Модульный файл конфигурации.
+# Модульный файл конфигурации группы скриптов yaml_to_txt-*.py
 # Более приоритетный, чем общий файл конфигурации configs/config.yaml
-# ==========================================
-# Настройка группы скриптов yaml_to_txt-*.py
-# ==========================================
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
 
-#ExampleScript1 <- 1-й пример конфигурации скрипта-клиента из scripts/additional/yaml_to_txt/
-ExampleList1:
-  yaml_paths: ['raw-data/ExampleList/DNS/results-dns.yaml'] # Входные данные для конвертации
+ExampleList1: # <- 1-й пример конфигурации скрипта-клиента из scripts/additional/yaml_to_txt/
+  yaml_paths:                                               # Входные данные для конвертации
+    - 'raw-data/ExampleList/DNS/results-dns.yaml'
   output_dir: 'raw-data/NewExampleList/TXT'                 # Выходные данные после конвертации
   recursive_search: false                                   # true/false. Рекурсивный поиск
   type_generation: 'recreation'                             # Тип генерации: recreation - полностью пересоздаёт TXT файлы /additive - режим дозаписывания, без полного затирания TXT
 
-#ExampleScript2 <- 2-й пример конфигурации скрипта-клиента из scripts/additional/yaml_to_txt/
-ExampleList1:
+ExampleList1: # <- 2-й пример конфигурации скрипта-клиента из scripts/additional/yaml_to_txt/
   #... описание параметров

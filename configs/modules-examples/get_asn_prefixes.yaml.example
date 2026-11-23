@@ -1,0 +1,27 @@
+# Модульный файл конфигурации скрипта get_asn_prefixes.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+# Основные директории (относительно корня проекта)
+DATA_DIR: "raw-data/ASN-db/prefixes"          # Директория хранения файлов
+BACKUP_DIR: "raw-data/ASN-db/backups"         # Директория для бэкапов
+LOG_DIR: "logs/additional/get_asn_prefixes"   # Директория для логов
+
+# TTL файлов (в минутах)
+TABLE_TTL_MINUTES: 300      # TTL для table.jsonl
+ASNS_TTL_MINUTES: 1440      # TTL для asns.csv
+
+# Общие настройки
+MAX_BACKUPS: 3              # Максимальное количество бэкапов
+DOWNLOAD_TIMEOUT: 30        # Таймаут скачивания в секундах
+MIN_FILE_SIZE: 1024         # Минимальный размер файла в байтах (1KB)
+LOG_LEVEL: "INFO"           # Уровень логирования (DEBUG, INFO, WARNING, ERROR)
+
+# User-Agent (обязательно для bgp.tools - изменить под себя)
+USER_AGENT: "Project: MikroTik-ARMA - Source: https://github.com/FatNik329/MikroTik-ARMA - email: my@email.net"
+
+# URL-ы источников
+URLS:
+  prefixes: "https://bgp.tools/table.jsonl"
+  asns: "https://bgp.tools/asns.csv"

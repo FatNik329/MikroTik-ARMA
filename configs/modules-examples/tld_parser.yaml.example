@@ -1,0 +1,22 @@
+# Модульный файл конфигурации скрипта tld_parser.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+# Настройка путей
+paths:
+  input_file_tld: "configs/AddressLists/TLD-ALL-list/Template/tld_database"       # Источник данных (iana.org), файл - создаётся при скачивании
+  output_file_tld: "configs/AddressLists/TLD-ALL-list/Template/tld_domains.txt"   # Выходной TXT файл - создаётся при парсинге
+  template_dir_yaml: "configs/AddressLists/TLD-ALL-list/DNS"                      # Путь сохранения YAML шаблонов
+  log_dir: "logs/additional/tld_parser"                                           # Директория логов
+
+# Настройка URL скачивания
+download:
+#HTML источник IANA -> https://www.iana.org/domains/root/db
+#TXT источник IANA -> https://data.iana.org/TLD/tlds-alpha-by-domain.txt
+  url: "https://data.iana.org/TLD/tlds-alpha-by-domain.txt"                       # URL для скачивания TLD
+  timeout: 30                                                                     # Таймаут скачивания
+
+# Уровень логирования (DEBUG, INFO, WARNING, ERROR)
+logging:
+  level: "INFO"

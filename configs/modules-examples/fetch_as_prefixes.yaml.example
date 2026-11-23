@@ -1,0 +1,37 @@
+# Модульный файл конфигурации скрипта fetch_as_prefixes.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+logging:                  # Настройки логирования
+  log_level: "INFO"       # Уровень детализации логов: DEBUG, INFO, WARNING, ERROR, CRITICAL
+
+mode: "file"              # Режим работы: "api" или "file"
+enable_gen_asn_txt: true  # true/false - включить генерацию текстовых ASN файлов
+path_save_asn_txt:        # Пути сохранения TXT файлов каждого листа
+  ExampleList1: "/path/to/ExampleList1/TXT"
+  ExampleList2: "/path/to/ExampleList2/TXT"
+
+cache_raw_results:        # Настройки кэша
+  ttl: 43200              # Время актуальности кэша (сек.) = 12 час
+
+settings_api:             # Настройки API получения префиксов ASN
+  delay: 15               # Задержка между запросами
+  max_retries: 2          # Количество запросов при неудачной попытке
+  user_agent: "MikroTik-ARMA - example@mail.com" # Настройки HTTP User-Agent. Укажите свои данные.
+
+source_priority:      # Настройка приоритетов внеших источников
+  - "bgp_tools"       # Первый приоритет
+  - "ripe_stat"       # Второй приоритет
+
+url_service:          # URL внешних сервисов для получения префиксов - {asn} будет заменён на номер AS без "AS"
+  ripe_stat: "https://stat.ripe.net/data/announced-prefixes/data.json?resource={asn}"
+  bgp_tools: "https://bgp.tools/table.txt"
+
+ip_type:       # Настройки получаемых префиксов
+  ipv4: true   # true/false получать префиксы IPv4
+  ipv6: true   # true/false получать префиксы IPv6
+
+storage_raw_data:    # Настройки хранения сырых данных
+  backup_files: 3    # Количество хранимых бэкапов (по умолчанию 3)
+  path_external_data: "/path/to/ARMA/raw-data/ASN-db/prefixes"  # Путь к данным (table.jsonl, asns.csv) для file режима

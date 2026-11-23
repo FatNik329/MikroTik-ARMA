@@ -1,0 +1,39 @@
+# Модульный файл конфигурации скрипта dns_fwd.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+data_source: "logs"  # Источник получения данных: logs -> файлы-журналы | metrics -> API | jsonl -> универсальный формат
+metrics:             # Раздел настроек режима 'metrics'
+  url: "http://localhost:8080/api/metrics" # Адрес API
+  auth_user: "myuser"                 # опционально, null - без auth user
+  auth_pass: "mypassword-user"        # опционально, null - без auth pass
+  recent_count: 100                   # Количество последних записей (по умолч. отдаёт dnscrypt-proxy -> 100)
+  timeout: 10                         # Время без ответа API
+jsonl:
+  path_jsonl: "/path/to/example_dns_logs"   # Директория универсальных лог файлов JSONL
+  rate_limit_file: "1d"                     # Обрабатывать файлы за последние N дней
+  timestamp_field: "1h"                     # или null для отключения фильтрации по времени в записях (за последние N часов)
+logging:
+  query_log_path: "/path/to/dnscrypt/logs/query.log"  # Основной путь до лог файла DNSCrypt (data_source -> logs)
+  log_level: "INFO"                                   ## DEBUG/INFO/WARNING/ERROR/CRITICAL
+
+resolver:
+  dns_servers:                 # Список используемых серверов DNS
+    - "127.0.0.1"              # DNSCrypt1 - localhost
+  ip_type:                     # Настройки резолвинга IP
+    ipv4: true                 # Резолвить IPv4 (True/False)
+    ipv6: true                 # Резолвить IPv6 (True/False)
+  ttl_failed_resolve: "1d"     # Период хранения кэша для доменов, которые не отрезолвились (1d/5d/2w/1m:day/week/month)
+  parallel:
+    enabled: false             # Включить параллельную обработку (true/false)
+    max_workers: 5             # Общее число потоков
+    batch_size: 10             # Доменов за раз
+    delay: 0.2                 # Задержка между пачками (сек.)
+  timeout: 3
+
+storage_raw_data:               # Настройки хранения raw-data
+  retention_days_domain: "14d"  # Количество дней хранить неактивные домены
+  retention_days_ips: "7d"      # Количество дней хранить неактиные (historical) IP доменов
+  backup_files: 2               # Количество backup-копий
+  skip_duplicates: false        # Пропускать дубликаты шаблонов при формировании results-dns.yaml (true - не пропускать/false - пропускать)

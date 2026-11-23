@@ -1,0 +1,54 @@
+# Модульный файл конфигурации скрипта get_asn_mmdb.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+# Ожидаемые поля для базы в рамках системы MikroTik-ARMA
+SYSTEM_REQUIRED_FIELDS:
+  - asn
+  - org
+  - country_code
+
+# Сервисы для скачивания MMDB баз (приоритет определяется порядком)
+SERVICES:
+  iplocate.io:
+    urls:
+      - "https://www.iplocate.io/download/ip-to-asn.mmdb?apikey=<YOUR_API_KEY>"
+      - "https://github.com/iplocate/ip-address-databases/blob/main/ip-to-asn/ip-to-asn.mmdb"
+    field_mapping: {}
+
+  ipinfo.io:
+    urls:
+      - "https://ipinfo.io/data/ipinfo_lite.mmdb?token=<YOUR_TOKEN>"
+    field_mapping:   # Раздел сопоставления полей (пример): org (MikroTik-ARMA) -> as_name (ipinfo.io)
+      org: as_name
+
+# Пути для файлов
+MMDB_DIR: "raw-data/ASN-db/"           # Директория для MMDB файлов
+BACKUP_DIR: "raw-data/ASN-db/backups"  # Директория для бэкапов MMDB
+MMDB_FILENAME: "ip-to-asn.mmdb"        # Имя MMDB файла
+
+# Параметры бэкапов
+MAX_BACKUPS: 5                         # Максимальное количество хранимых бэкапов MMDB
+
+# Параметры скачивания
+DOWNLOAD_TIMEOUT: 30                   # Таймаут скачивания в секундах
+
+# Минимальный размер файла (в байтах)
+# Формула: МБ × 1024 × 1024
+# 15 MB = 15 * 1024 * 1024 = 15,728,640 байт
+# 256 MB = 256 * 1024 * 1024 = 268,435,456 байт
+# 1 GB = 1 * 1024 * 1024 * 1024 = 1,073,741,824 байт
+MIN_FILE_SIZE: 15728640   # 15 MB
+
+# Логирование
+LOG_DIR: "logs/additional/get_asn_mmdb"
+LOG_LEVEL: "INFO"
+
+# Отладка (срабатывает в случае провальной проверки MMDB базы)
+DEBUG_DUMP_RECORDS: 2                  # Сколько записей выводить при ошибке (0 = отключено) - работает в обход основного DEBUG режима
+DEBUG_TEST_IPS:                        # IP для проверки MMDB
+  - "8.8.8.8"
+  - "1.1.1.1"
+  - "77.88.8.8"
+  - "208.67.222.222"

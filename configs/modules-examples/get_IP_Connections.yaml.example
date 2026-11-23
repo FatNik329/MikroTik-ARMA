@@ -1,0 +1,41 @@
+# Модульный файл конфигурации скрипта get_IP_Connections.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+# --- Учётные данные по умолчанию ---
+default_username: "MyUsername"
+default_password: "PasswordUsername"
+
+# --- Порты API ---
+api_port: 8728
+api_ssl_port: 8729
+ssl: true
+
+# --- Очистка устаревших записей ---
+# Удалять записи, которые не появлялись более N дней (last_seen)
+cleanup_days: 180
+
+# --- Индивидуальные учётные данные для конкретных устройств ---
+# Формат: "IP": ["username", "password", SSL, порт]
+# SSL и порт опциональны
+special_credentials:
+  "192.168.1.1": ["username1", "password", false, 2887]
+  "192.168.2.2": ["username2", "password"]
+
+# --- Список устройств для подключения ---
+devices:
+  - "192.168.1.1"
+  - "192.168.2.2"
+
+# --- Внешняя фильтрация ---
+asn_filter: "none"               # 'none' или 'path/to/results-as.json'
+dns_filter: "none"               # 'none' или 'path/to/results-dns.yaml'
+
+# Директория сохранения выходных данных
+output_dir: "raw-data/ExampleData/"   
+
+# --- Фильтрация на уровне устройства (connections) ---
+src_address: "ALL"               # Фильтр адреса источника (параметры: 'ALL' - все SRC-ADDRESS connections. Или IP адрес источника: '192.168.0.10' или порт ':53')
+dst_address: "ALL"               # Фильтр адреса назначения (параметры 'ALL' - все DST-ADDRESS connections. Или IP адрес источника: '1.1.1.1' или порт ':443')
+conn_mark: "none-mark"           # Фильтр Connection Mark (параметры: none-mark - все соединения, без маркировки. Или наименование Connection Mark)

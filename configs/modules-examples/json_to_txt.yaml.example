@@ -1,18 +1,15 @@
-# Модульный файл конфигурации.
+# Модульный файл конфигурации группы скриптов json_to_txt-*.py
 # Более приоритетный, чем общий файл конфигурации configs/config.yaml
-# ==========================================
-# Настройка группы скриптов json_to_txt-*.py
-# ==========================================
+# Пример, рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
 
-#ExampleScript1 <- 1-й пример конфигурационного файла скрипта-клиента из scripts/additional/json_to_txt/
-ExampleScript1:
-  json_paths:
+ExampleScript1: # <- 1-й пример конфигурационного файла скрипта-клиента из scripts/additional/json_to_txt/
+  json_paths:                                                  # Настройка путей входных данных
     - 'raw-data/ExampleList/report/ExampleList-report.json'
-#   - 'raw-data/ExampleList2/report/ExampleList-report.json'
-  output_dir: 'raw-data/NewExampleList/TXT/JSON'
-  recursive_search: false
+    - 'raw-data/ExampleList2/report/ExampleList-report.json'
+  output_dir: 'raw-data/NewExampleList/TXT/JSON'               # Выходные данные после обработки
+  recursive_search: false                                      # Рекурсивная обработка директорий
   type_generation: 'recreation' # Тип генерации: recreation - полностью пересоздаёт TXT файлы /additive - режим дозаписывания, без полного затирания TXT
 
-#ExampleScript2 <- 2-й пример конфигурационного файла скрипта-клиента из scripts/additional/json_to_txt/
-ExampleScript2:
-  #... описание параметров
+ExampleScript2: # <- 2-й пример конфигурационного файла скрипта-клиента из scripts/additional/json_to_txt/
+  #...
