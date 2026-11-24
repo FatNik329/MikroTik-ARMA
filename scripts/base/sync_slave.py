@@ -7,6 +7,7 @@ import threading
 import logging
 import os
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from collections import defaultdict
@@ -15,23 +16,48 @@ from routeros_api.exceptions import RouterOsApiConnectionError, RouterOsApiCommu
 import ssl
 from typing import Dict, Set, List, Tuple, Optional, Any
 
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+from core.maintenance.config_manager import get_config
+
 # Настройка логгирования
 def setup_logger():
     global logger
 
     logger = logging.getLogger('sync_slave')
     logger.setLevel(logging.DEBUG)
+    logger.propagate = False
 
     class HostnameFilter(logging.Filter):
         def filter(self, record):
             record.hostname = getattr(threading.current_thread(), 'hostname', 'Main')
             return True
+
     formatter = logging.Formatter(
         '%(asctime)s - %(levelname)s - %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S'
     )
 
-        # Консольный вывод
+    # Консольный вывод
     ch = logging.StreamHandler()
     ch.setFormatter(formatter)
     ch.addFilter(HostnameFilter())
@@ -39,7 +65,7 @@ def setup_logger():
 
     # Файловый вывод (логи)
     log_file = Path('logs/base/sync_slave/sync_slave.log')
-    log_file.parent.mkdir(exist_ok=True)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
     fh = logging.FileHandler(log_file)
     fh.setFormatter(formatter)
     fh.addFilter(HostnameFilter())
@@ -250,24 +276,28 @@ class MikroTikSyncer:
         self.error_counter = 0
 
     def _load_config(self) -> Dict[str, Any]:
-        """Загрузка всех конфигураций"""
+        """Загрузка всех конфигураций.
+
+        Приоритеты (по возрастанию):
+            1. configs/config.yaml
+            2. configs/modules/sync_slave.yaml  (переопределяет глобальный)
+            3. security/mikrotik.yaml           (высший приоритет для batch_size,
+                                                 update_delay, timeout)
+        """
         try:
-            with open('security/mikrotik.yaml') as f:
-                mikrotik_config = yaml.safe_load(f) or {}
-
-            with open('configs/config.yaml') as f:
-                general_config = yaml.safe_load(f) or {}
-
-            slave_settings = general_config.get('sync_slave', {})
+            # Секция sync_slave: модульный > глобальный (deep merge)
+            slave_settings = get_config('sync_slave') or {}
             slave_settings.setdefault('sett_auth', {'use_ssl': False})
             slave_settings.setdefault('setting_sync', {})
 
-            # Применение приоритетов - параметры из mikrotik.yaml переопределяют config.yaml
-            # Объединяет настройки с приоритетом для mikrotik.yaml
+            # security/mikrotik.yaml (высший приоритет)
+            with open('security/mikrotik.yaml') as f:
+                mikrotik_config = yaml.safe_load(f) or {}
+
+            # Применение приоритетов - параметры из mikrotik.yaml переопределяют
             for key in ['batch_size', 'update_delay', 'timeout']:
                 if key in mikrotik_config:
                     if key == 'batch_size':
-                        # batch_size может быть в корне mikrotik.yaml
                         slave_settings.setdefault('parallel', {})['batch_size'] = mikrotik_config[key]
                     elif key == 'update_delay':
                         slave_settings.setdefault('setting_sync', {})[key] = mikrotik_config[key]
@@ -281,6 +311,9 @@ class MikroTikSyncer:
             if 'setting_sync' in mikrotik_config and 'update_delay' in mikrotik_config['setting_sync']:
                 slave_settings.setdefault('setting_sync', {})['update_delay'] = mikrotik_config['setting_sync']['update_delay']
 
+            # Логирование источников конфигурации
+            self._log_config_sources(slave_settings, mikrotik_config)
+
             # Настройка уровня логирования
             log_level = slave_settings.get('logging', {}).get('log_level', 'INFO')
             self.logger.setLevel(getattr(logging, log_level))
@@ -292,6 +325,54 @@ class MikroTikSyncer:
         except Exception as e:
             self.logger.critical(f"Ошибка загрузки конфигурации: {str(e)}")
             raise
+
+    def _log_config_sources(self, slave_settings: Dict[str, Any], mikrotik_config: Dict[str, Any]):
+        """Логирует, откуда взяты параметры конфигурации (A1/F)."""
+        global_path = Path('configs/config.yaml')
+        module_path = Path('configs/modules/sync_slave.yaml')
+
+        # Источники секции sync_slave
+        sources = []
+        if global_path.exists() and self._yaml_has_section(global_path, 'sync_slave'):
+            sources.append(str(global_path))
+        if module_path.exists():
+            sources.append(str(module_path))
+
+        if sources:
+            self.logger.info(
+                f"Конфигурация sync_slave: источники — {', '.join(sources)}"
+            )
+        else:
+            self.logger.warning(
+                f"Конфигурация sync_slave не найдена "
+                f"ни в {global_path}, ни в {module_path}"
+            )
+
+        # Параметры, переопределённые mikrotik.yaml
+        mikrotik_overrides = []
+        for key in ['batch_size', 'update_delay', 'timeout']:
+            if key in mikrotik_config:
+                mikrotik_overrides.append(f"{key} (из security/mikrotik.yaml)")
+        if 'parallel' in mikrotik_config and 'batch_size' in mikrotik_config['parallel']:
+            mikrotik_overrides.append("parallel.batch_size (из security/mikrotik.yaml)")
+        if 'setting_sync' in mikrotik_config and 'update_delay' in mikrotik_config['setting_sync']:
+            mikrotik_overrides.append("setting_sync.update_delay (из security/mikrotik.yaml)")
+
+        if mikrotik_overrides:
+            self.logger.info(
+                f"Конфигурация sync_slave: параметры переопределены "
+                f"security/mikrotik.yaml: {', '.join(sorted(set(mikrotik_overrides)))}"
+            )
+
+    @staticmethod
+    def _yaml_has_section(path: Path, section: str) -> bool:
+        """Проверяет, есть ли ключ верхнего уровня section в YAML-файле."""
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = yaml.safe_load(f) or {}
+            return isinstance(data, dict) and section in data
+        except Exception:
+            return False
 
     def check_ipv6_support(self, api) -> bool:
         """Проверка поддержки IPv6 на устройстве"""
