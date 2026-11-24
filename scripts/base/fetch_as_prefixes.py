@@ -13,6 +13,30 @@ import yaml
 import shutil
 from datetime import datetime
 
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
+
 # Создание директории logs/fetch_as_prefixes
 log_path = Path('logs/base/fetch_as_prefixes/fetch_as_prefixes.log')
 log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -36,13 +60,34 @@ def parse_args():
     return parser.parse_args()
 
 def load_config():
-    """Загрузка конфигурации"""
-    config_path = Path("configs/config.yaml")
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
-    fetch_config = config["fetch_as_prefixes"]
+    """
+    Загрузка конфигурации скрипта.
+
+    Источники (по возрастанию приоритета):
+        1. configs/config.yaml                    → секция fetch_as_prefixes
+        2. configs/modules/fetch_as_prefixes.yaml → весь файл
+
+    Модульный файл накладывается поверх глобального (deep merge).
+    Обратная совместимость: если модульного файла нет — поведение
+    идентично прежнему (только секция из configs/config.yaml).
+    """
+    try:
+        fetch_config = get_config(script_name='fetch_as_prefixes')
+    except Exception as e:
+        logging.exception(f"Ошибка загрузки конфигурации через get_config: {e}")
+        sys.exit(1)
+
+    if not fetch_config:
+        logging.error(
+            "Конфигурация для fetch_as_prefixes не найдена "
+            "ни в configs/config.yaml, ни в configs/modules/fetch_as_prefixes.yaml"
+        )
+        sys.exit(1)
+
+    # Дефолт режима (сохранён для обратной совместимости)
     if 'mode' not in fetch_config:
         fetch_config['mode'] = 'api'
+
     return fetch_config
 
 def get_address_lists(name_list=None):
@@ -131,7 +176,7 @@ def parse_as_list_with_markers(as_list: list, asns_mapping: dict, config: dict) 
         elif item.startswith("CC_"):
             country_code = item[3:]
             include_countries.add(country_code.upper())
-            logging.info(f"Включает только страну: {country_code}")
+            logging.info(f"Включает страну: {country_code}")
 
         # Обычный AS
         elif item.startswith("AS"):
