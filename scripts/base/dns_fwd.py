@@ -15,11 +15,36 @@ import time
 import requests
 import tempfile
 import shutil
+import sys
 from glob import glob
 from pathlib import Path
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import OrderedDict
+
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
 
 # 2. Глобальные переменные
 # Глобальный логгер, резолвер, кэш
@@ -28,6 +53,37 @@ resolver = dns.resolver.Resolver()
 failed_cache = {}
 
 # 3. Вспомогательные функции
+def parse_dns_server(server: str) -> tuple:
+    """
+    Разбирает строку DNS-сервера на (host, port).
+
+    Поддерживаемые форматы:
+        "8.8.8.8"              -> ("8.8.8.8", 53)
+        "127.0.0.1:5335"       -> ("127.0.0.1", 5335)
+        "2001:db8::1"          -> ("2001:db8::1", 53)      # IPv6 без порта
+        "[2001:db8::1]:5335"   -> ("2001:db8::1", 5335)    # IPv6 с портом
+    """
+    if not isinstance(server, str):
+        return str(server), 53
+
+    server = server.strip()
+
+    # IPv6 с портом в скобках: [::1]:5335
+    if server.startswith('['):
+        host, _, rest = server[1:].partition(']')
+        if rest.startswith(':') and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, 53
+
+    # IPv4/хост с портом: 127.0.0.1:5335
+    if ':' in server:
+        host, _, maybe_port = server.rpartition(':')
+        if maybe_port.isdigit():
+            return host, int(maybe_port)
+
+    # IPv6 без порта (несколько двоеточий, последний сегмент — не порт)
+    return server, 53
+
 def convert_ordered_dict(obj):
     """Рекурсивно преобразует OrderedDict в обычные dict"""
     if isinstance(obj, OrderedDict):
@@ -68,10 +124,8 @@ def safe_yaml_dump(data, filepath, logger):
             yaml.dump(data, f, sort_keys=False, allow_unicode=True)
 
 def validate_log_format(log_file):
-    """Проверяет соответствие формата лога (dnscrypt-proxy) ожидаемому шаблону"""
     try:
         with open(log_file, 'r') as f:
-            # Проверяет первые 10 строк или весь файл, если меньше
             for i, line in enumerate(f):
                 if i >= 10:
                     break
@@ -80,16 +134,16 @@ def validate_log_format(log_file):
                 if not line:
                     continue
 
-                # Проверка базового формата строки:
-                # [дата] IP домен тип_запроса статус время сервер
+                # Формат LTSV: (time:... host:... message:...)
+                if 'time:' in line and 'message:' in line and 'type:' in line:
+                    return True
+
+                # Формат TSV: [дата] IP домен тип_запроса статус время сервер
                 if not (line.startswith('[') and ']' in line):
                     return False
-
                 parts = line.split(']', 1)[1].strip().split()
-                if len(parts) < 6:  # Минимальное количество частей
+                if len(parts) < 6:
                     return False
-
-                # Проверка формата даты
                 date_part = line.split(']')[0][1:]
                 try:
                     datetime.strptime(date_part, '%Y-%m-%d %H:%M:%S')
@@ -140,15 +194,24 @@ def setup_logging(config):
     log_level = config["dns_fwd"]["logging"].get("log_level", "INFO").upper()
     numeric_level = getattr(logging, log_level, logging.INFO)
 
-    logging.basicConfig(
-        level=numeric_level,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S',
-        handlers=[
-            logging.FileHandler(log_path),
-            logging.StreamHandler()
-        ]
+    root = logging.getLogger()
+    for h in root.handlers[:]:
+        root.removeHandler(h)
+        h.close()
+
+    formatter = logging.Formatter(
+        fmt='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
     )
+    file_handler = logging.FileHandler(log_path)
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    root.setLevel(numeric_level)
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+
     return logging.getLogger(__name__)
 
 def load_failed_cache(config):
@@ -316,15 +379,21 @@ def load_configs():
             logger.warning(f"Ошибка конвертации домена '{domain}': {e}")
             return domain.lower()
 
-    logger.info("Загрузка конфигурации configs/config.yaml...")
+    logger.debug("Загрузка конфигурации через config_loader (get_config)...")
     try:
-        with open("configs/config.yaml", "r") as f:
-            config = yaml.safe_load(f)
+        dns_fwd_config = get_config(script_name="dns_fwd")
+        if not dns_fwd_config:
+            logger.error(
+                "Конфигурация dns_fwd не найдена ни в configs/config.yaml, "
+                "ни в configs/modules/dns_fwd.yaml"
+            )
+            raise RuntimeError("Конфигурация dns_fwd не найдена")
+        config = {"dns_fwd": dns_fwd_config}
     except Exception as e:
-        logger.error(f"Ошибка загрузки config.yaml: {e}")
+        logger.error(f"Ошибка загрузки конфигурации dns_fwd: {e}")
         raise
 
-    logger.info("Загрузка списков из configs/address_lists.yaml...")
+    logger.debug("Загрузка списков из configs/address_lists.yaml...")
     try:
         with open("configs/address_lists.yaml", "r") as f:
             address_lists = yaml.safe_load(f)["addressList"]
@@ -585,8 +654,10 @@ def resolve_domain(domain: str, dns_servers: list, timeout: float, config: dict)
     logger.debug(f"Попытка разрешить домен: {domain} (IDN: {'xn--' in domain})")
 
     for server in dns_servers:
+        host, port = parse_dns_server(server)
         try:
-            resolver.nameservers = [server]
+            resolver.nameservers = [host]
+            resolver.nameserver_ports = {host: port}
 
             if config["dns_fwd"]["resolver"]["ip_type"]["ipv4"]:
                 try:
@@ -1426,6 +1497,14 @@ def save_results(results, dns_servers, timeout, config, domain_records):
 # 5. Точка входа
 def main():
     try:
+        # Базовая настройка для get_config()
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S',
+            handlers=[logging.StreamHandler()]
+        )
+
         config, address_lists, domain_configs, domain_records = load_configs()
         global logger, failed_cache
 
@@ -1439,14 +1518,16 @@ def main():
         logger.info("Проверка DNS-серверов...")
         available_servers = []
         for server in dns_servers:
+            host, port = parse_dns_server(server)
             try:
                 resolver = dns.resolver.Resolver()
-                resolver.nameservers = [server]
+                resolver.nameservers = [host]
+                resolver.nameserver_ports = {host: port}
                 resolver.timeout = 2
                 resolver.lifetime = 4
                 resolver.resolve("google.com", "A")
                 available_servers.append(server)
-                logger.info(f"DNS сервер {server} доступен")
+                logger.info(f"DNS сервер {server} доступен (host={host}, port={port})")
             except Exception as e:
                 logger.warning(f"DNS сервер {server} недоступен: {type(e).__name__}")
 
@@ -1473,8 +1554,8 @@ def main():
             jsonl_config = config["dns_fwd"]["jsonl"]
             results = parse_jsonl_log(jsonl_config, domain_configs)
         else:
-            # Данные из лог журналов
-            log_path = config["dns_fwd"]["logging"]["query_log_path"]
+            # Данные из лог журналов dnscrypt-proxy
+            log_path = config["dns_fwd"]["logs"]["query_log_path"]
 
             if not os.path.exists(log_path):
                 logger.error(f"Путь не найден: {log_path}")
@@ -1497,7 +1578,7 @@ def main():
                     logger.error(f"В директории {log_path} не найдено .log файлов")
                     return
 
-            results = parse_query_log(log_path, domain_configs, source_type="dnscrypt")
+            results = parse_query_log(log_path, domain_configs)
 
         # Анализ дубликатов
         logger.info("\n=== Анализ дубликатов шаблонов ===")
