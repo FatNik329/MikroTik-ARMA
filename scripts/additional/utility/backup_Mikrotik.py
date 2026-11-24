@@ -6,38 +6,29 @@ from datetime import datetime
 import sys
 import socket
 
-# ===== КОНФИГУРАЦИЯ СКРИПТА =====
-# Учетные данные по умолчанию
-DEFAULT_USERNAME = 'MyUsername'
-DEFAULT_PASSWORD = 'MyPasswordUser'
-
-# Настройки подключения
-SSH_TIMEOUT = 30  # Таймаут подключения в секундах
-DEFAULT_PORT = 22 # Порт SSH по умолчанию
-
-# Индивидуальные учетные данные для конкретных устройств
-# Формат: "IP": ("username", "password", SSH порт)
-SPECIAL_CREDENTIALS = {
-    "192.168.0.1": ("User1", "PasswordUser1"),
-    "192.168.1.1": ("User2", "PasswordUser2"),
-    "192.168.2.1": ("User3", "PasswordUser3"),
-}
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
 
 
-# Список устройств для резервного копирования
-DEVICES = [
-    "192.168.0.1",     # Device1
-    "192.168.1.1",     # Device2
-    "192.168.2.2",     # Device3
-]
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-# Настройки резервного копирования
-BACKUP_PATH = "/path/to/mikrotik/backup"  # Путь для сохранения бэкапов
-BACKUP_MODE = "only"  # Режимы: "only" - единственный файл с перезаписью, "tmps" - с timestamp
-COMMAND_EXPORT = "/export terse"  # Команда для выгрузки конфигурации. "/export", "/export terse", "/export verbose", "/export show-sensitive"
-
-# Настройки логирования
+# ===== Настройка логирования =====
 script_name = Path(__file__).stem
+
 log_filename = f"{script_name}.log"
 log_path = Path(f'logs/additional/backup_Mikrotik/{log_filename}')
 log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,24 +37,37 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
-    handlers=[
-        logging.FileHandler(log_path),
-        logging.StreamHandler()
-    ]
+    handlers=[logging.FileHandler(log_path), logging.StreamHandler()],
+    force=True,
 )
+logging.getLogger("paramiko").setLevel(logging.WARNING)
+
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
+CONFIG = get_config(script_name)
+
+log_filename = f"{script_name}.log"
+log_path = Path(f'logs/additional/backup_Mikrotik/{log_filename}')
+log_path.parent.mkdir(parents=True, exist_ok=True)
 
 # Уровень логирования Paramiko
 logging.getLogger("paramiko").setLevel(logging.WARNING)
 
+
 # ===== КОД СКРИПТА =====
 
 class MikroTikBackup:
-    def __init__(self, host, username, password, port=22, backup_path="./backups"):
+    def __init__(self, host, username, password, port=22, backup_path="./backups",
+                 ssh_timeout=30, command_export="/export terse"):
         self.host = host
         self.username = username
         self.password = password
         self.port = port
         self.backup_path = Path(backup_path)
+        self.ssh_timeout = ssh_timeout
+        self.command_export = command_export
         self.ssh_client = None
         self.device_name = None
 
@@ -79,7 +83,7 @@ class MikroTikBackup:
                 port=self.port,
                 username=self.username,
                 password=self.password,
-                timeout=SSH_TIMEOUT,
+                timeout=self.ssh_timeout,
                 look_for_keys=False,
                 allow_agent=False
             )
@@ -157,7 +161,7 @@ class MikroTikBackup:
             logging.info(f"Экспорт конфигурации {self.host}")
 
             # Выполнение команды export
-            stdin, stdout, stderr = self.ssh_client.exec_command(COMMAND_EXPORT)
+            stdin, stdout, stderr = self.ssh_client.exec_command(self.command_export)
             config_data = stdout.read().decode('utf-8')
 
             if not config_data:
@@ -218,31 +222,47 @@ class MikroTikBackup:
             self.ssh_client.close()
             logging.info(f"Отключение от {self.host}")
 
+
 def main():
     """Основная функция скрипта"""
     logging.info("\n=== Запуск %s - резервное копирование MikroTik (RSC) ===", script_name)
 
-    logging.info(f"Количество устройств для бэкапа: {len(DEVICES)}")
-    logging.info(f"Путь сохранения бэкапов: {BACKUP_PATH}")
-    logging.info(f"Режим бэкапа: {BACKUP_MODE}")
-    logging.info(f"Команда экспорта: {COMMAND_EXPORT}")
+    # ===== Чтение параметров из YAML-конфигурации =====
+    default_username = CONFIG.get('default_username', 'MyUsername')
+    default_password = CONFIG.get('default_password', 'MyPasswordUser')
+    ssh_timeout = CONFIG.get('ssh_timeout', 30)
+    default_port = CONFIG.get('default_port', 22)
+    special_credentials = CONFIG.get('special_credentials', {}) or {}
+    devices = CONFIG.get('devices', []) or []
+    backup_path = CONFIG.get('backup_path', '/ARMA/MikroTik-Backup')
+    backup_mode = CONFIG.get('backup_mode', 'only')
+    command_export = CONFIG.get('command_export', '/export terse')
+
+    # Для использования в export_configuration() (BACKUP_MODE как глобальная)
+    global BACKUP_MODE
+    BACKUP_MODE = backup_mode
+
+    logging.info(f"Количество устройств для бэкапа: {len(devices)}")
+    logging.info(f"Путь сохранения бэкапов: {backup_path}")
+    logging.info(f"Режим бэкапа: {backup_mode}")
+    logging.info(f"Команда экспорта: {command_export}")
 
     successful_backups = 0
     failed_backups = 0
 
-    for device_ip in DEVICES:
+    for device_ip in devices:
         try:
             # Проверяет, есть ли индивидуальные учетные данные для устройства
-            if device_ip in SPECIAL_CREDENTIALS:
-                creds = SPECIAL_CREDENTIALS[device_ip]
+            if device_ip in special_credentials:
+                creds = special_credentials[device_ip]
                 username = creds[0]
                 password = creds[1]
-                port = creds[2] if len(creds) > 2 else DEFAULT_PORT
+                port = creds[2] if len(creds) > 2 else default_port
                 logging.info(f"Используются индивидуальные учетные данные для {device_ip} (порт: {port})")
             else:
-                username = DEFAULT_USERNAME
-                password = DEFAULT_PASSWORD
-                port = DEFAULT_PORT
+                username = default_username
+                password = default_password
+                port = default_port
                 logging.info(f"Используются учетные данные по умолчанию для {device_ip}")
 
             backup_manager = MikroTikBackup(
@@ -250,7 +270,9 @@ def main():
                 username=username,
                 password=password,
                 port=port,
-                backup_path=BACKUP_PATH
+                backup_path=backup_path,
+                ssh_timeout=ssh_timeout,
+                command_export=command_export
             )
 
             if backup_manager.backup():
@@ -266,7 +288,7 @@ def main():
     logging.info("--- Статистика выполнения ---")
     logging.info(f"Успешные бэкапы: {successful_backups}")
     logging.info(f"Неудачные бэкапы: {failed_backups}")
-    logging.info(f"Всего устройств: {len(DEVICES)}")
+    logging.info(f"Всего устройств: {len(devices)}")
 
     if failed_backups == 0:
         logging.info("Все бэкапы выполнены успешно")
@@ -276,6 +298,7 @@ def main():
         logging.warning(f"Имеются неудачные бэкапы: {failed_backups}")
         logging.info("=== Выполнение завершено ===")
         return 0
+
 
 if __name__ == "__main__":
     try:
