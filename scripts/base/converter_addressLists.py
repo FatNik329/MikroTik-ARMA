@@ -8,11 +8,37 @@ import re
 import json
 import shutil
 import ipaddress
+import sys
+from typing import Any, Dict
 from unidecode import unidecode
 from datetime import datetime, timedelta
 from pathlib import Path
 from ipaddress import ip_address, AddressValueError
 import tldextract
+
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
 
 # Инициализация tldextract
 _extractor = tldextract.TLDExtract(
@@ -36,20 +62,15 @@ def setup_logging(config):
         handlers=[
             logging.FileHandler(log_path),
             logging.StreamHandler()
-        ]
+        ],
+    force=True,
     )
     return logging.getLogger(__name__)
 
-def load_comment_cache(list_name):
+def load_comment_cache(list_name, config):
     """Загружает кэш комментариев для каждого списка с проверкой TTL"""
     cache_file = Path(f"cache/converter_addressLists/{list_name}.json")
-
-    # Загрузка конфига для получения TTL
-    try:
-        config = load_config()
-        ttl_days = config.get("cache_sett", {}).get("ttl", 7)
-    except Exception:
-        ttl_days = 7  # Значение по умолчанию при ошибке
+    ttl_days = config.get("cache_sett", {}).get("ttl", 7)
 
     # Проверка срока жизни кэша
     if not cache_file.exists():
@@ -96,18 +117,12 @@ def load_comment_cache(list_name):
         return {"dns": {"domains_v4": {}, "domains_v6": {}, "ips_v4": {}, "ips_v6": {}},
                 "asn": {"ips_v4": {}, "ips_v6": {}}}
 
-def save_comment_cache(list_name, cache_data):
+def save_comment_cache(list_name, cache_data, config):
     """Сохраняет обновлённый кэш комментариев с метаинформацией"""
     cache_dir = Path("cache/converter_addressLists")
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / f"{list_name}.json"
-
-    # Загрузка конфига для получения TTL
-    try:
-        config = load_config()
-        ttl_days = config.get("cache_sett", {}).get("ttl", 7)
-    except Exception:
-        ttl_days = 7
+    ttl_days = config.get("cache_sett", {}).get("ttl", 7)
 
     try:
         existing_data = {}
@@ -142,68 +157,59 @@ def save_comment_cache(list_name, cache_data):
     except Exception as e:
         logger.error(f"Неожиданная ошибка сохранения кэша для {list_name}: {e}")
 
-def load_config():
-    """Загрузка конфигурации с значениями по умолчанию"""
-    default_config = {
-        "logging": {"log_level": "INFO"},
-        "settings_gen": {
-            "skip_domains": False,
-            "skip_ips": {
-                "ipv4": False,
-                "ipv6": False
-            },
-            "skip_asn": False,
-            "skip_dnsFWD": False,
-            "max_private_components": 4,
-            "merge_private_suffixes": False
-        },
-        "list_name": [],
-        "path_to_public_suffix": ""
-    }
+def load_config() -> Dict[str, Any]:
+    """
+    Загрузка конфигурации скрипта через config_manager.
+
+    Источники (по возрастанию приоритета):
+        1. configs/config.yaml          -> секция converter_addressLists
+        2. configs/modules/converter_addressLists.yaml (плоский)
+    """
+    return get_config(Path(__file__).stem)
+
+def check_list_names_in_address_lists(config):
+    """
+    Проверяет, что все list_name из конфига скрипта
+    присутствуют в configs/address_lists.yaml (секция addressList).
+    Пишет один WARNING со списком отсутствующих (не прерывает работу).
+    """
+    target_lists = config.get("list_name", [])
+    if not target_lists:
+        return
+
+    address_lists_path = Path("configs/address_lists.yaml")
+    if not address_lists_path.exists():
+        logger.warning(
+            f"Файл {address_lists_path} не найден — пропуск проверки list_name"
+        )
+        return
+
     try:
-        with open("configs/config.yaml", "r") as f:
-            user_config = yaml.safe_load(f).get("converter_add_list", {})
+        with open(address_lists_path, "r", encoding="utf-8") as f:
+            al_data = yaml.safe_load(f) or {}
+    except (yaml.YAMLError, IOError) as e:
+        logger.warning(
+            f"Не удалось прочитать {address_lists_path}: {e} — "
+            f"пропуск проверки list_name"
+        )
+        return
 
-        # Обработка list_name
-        if "list_name" not in user_config:
-            user_config["list_name"] = []
-        elif isinstance(user_config["list_name"], str):
-            user_config["list_name"] = [user_config["list_name"]]
+    known_lists = al_data.get("addressList", [])
+    if not isinstance(known_lists, list):
+        logger.warning(
+            f"Неожиданная структура {address_lists_path} "
+            f"(addressList не список) — пропуск проверки list_name"
+        )
+        return
 
-        # Обработка path_to_public_suffix
-        if "path_to_public_suffix" not in user_config:
-            user_config["path_to_public_suffix"] = ""
+    known_lists_set = {str(x) for x in known_lists}
 
-        if "settings_gen" in user_config:
-            if "skip_ips" in user_config["settings_gen"]:
-                if isinstance(user_config["settings_gen"]["skip_ips"], bool):
-                    skip_value = user_config["settings_gen"]["skip_ips"]
-                    user_config["settings_gen"]["skip_ips"] = {
-                        "ipv4": skip_value,
-                        "ipv6": skip_value
-                    }
-                elif isinstance(user_config["settings_gen"]["skip_ips"], dict):
-                    ips_config = user_config["settings_gen"]["skip_ips"]
-                    if "ipv4" not in ips_config:
-                        ips_config["ipv4"] = False
-                    if "ipv6" not in ips_config:
-                        ips_config["ipv6"] = False
-            if "skip_dnsFWD" not in user_config["settings_gen"]:
-                user_config["settings_gen"]["skip_dnsFWD"] = False
-            if "max_private_components" not in user_config["settings_gen"]:
-                user_config["settings_gen"]["max_private_components"] = 4
-            if "merge_private_suffixes" not in user_config["settings_gen"]:
-                user_config["settings_gen"]["merge_private_suffixes"] = False
-        return {**default_config, **user_config}
-    except FileNotFoundError:
-        logging.warning("Файл configs/config.yaml не найден, используются настройки по умолчанию")
-        return default_config
-    except yaml.YAMLError as e:
-        logging.error(f"Ошибка парсинга YAML в config.yaml: {e}")
-        return default_config
-    except Exception as e:
-        logging.error(f"Неожиданная ошибка загрузки конфига: {e}")
-        return default_config
+    missing = [name for name in target_lists if name not in known_lists_set]
+    if missing:
+        logger.warning(
+            f"Address List(s) указаны в list_name, но отсутствуют в "
+            f"{address_lists_path}: {', '.join(missing)}"
+        )
 
 def load_public_suffix_list(config):
     """
@@ -496,7 +502,7 @@ def process_dns_file(results_path, config):
             )
 
         # Загрузка кэша комментариев
-        cache = load_comment_cache(list_name)
+        cache = load_comment_cache(list_name, config)
         new_cache = {
             "domains_v4": {},
             "domains_v6": {},
@@ -760,7 +766,7 @@ def process_dns_file(results_path, config):
                         logger.error(f"Ошибка записи {ipv6_file}: {e}")
 
         # Сохранение обновленного кэша
-        save_comment_cache(list_name, {"dns": new_cache, "asn": cache.get("asn", {})})
+        save_comment_cache(list_name, {"dns": new_cache, "asn": cache.get("asn", {})}, config)
         logger.debug(f"Использовано кэшированных комментариев: {stats['cached_comments_used']}")
         return stats
 
@@ -789,7 +795,7 @@ def process_asn_file(asn_path, list_name, config):
             return None
 
         # Загрузка кэша комментариев
-        cache = load_comment_cache(list_name)
+        cache = load_comment_cache(list_name, config)
         new_cache = {
             "ips_v4": {},
             "ips_v6": {}
@@ -863,7 +869,7 @@ def process_asn_file(asn_path, list_name, config):
             "dns": cache.get("dns", {}),  # Сохраняет существующие DNS данные
             "asn": new_cache              # Обновляет только ASN часть
         }
-        save_comment_cache(list_name, full_cache)
+        save_comment_cache(list_name, full_cache, config)
         logger.debug(f"Использовано кэшированных комментариев ASN: {stats['cached_comments_used']}")
         return stats
 
@@ -993,12 +999,18 @@ def main():
         start_time = datetime.now()
         config = load_config()
         global logger
+        logger = setup_logging({})
+        config = load_config()
         logger = setup_logging(config)
-        log_level = config.get("logging", {}).get("log_level", "INFO").upper()
-        logger.setLevel(log_level)
-        for handler in logger.handlers:
-            handler.setLevel(log_level)
+        log_level = config.get("log_level", "INFO").upper()
+        logging.getLogger().setLevel(getattr(logging, log_level, logging.INFO))
+        for handler in logging.getLogger().handlers:
+            handler.setLevel(getattr(logging, log_level, logging.INFO))
         logger.info("\n===== Запуск converter_addressLists.py - генератор RSC файлов для MikroTik =====")
+
+        # Проверка list_name на наличие в configs/address_lists.yaml
+        check_list_names_in_address_lists(config)
+
         logger.debug(f"Конфигурация: {config}")
         total_stats = {
             'lists': 0,
