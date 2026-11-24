@@ -24,4 +24,3 @@ BACKUP_URL: "https://raw.githubusercontent.com/publicsuffix/list/main/public_suf
 
 # --- Файл ---
 FILENAME: "public_suffix_list.dat"  # Выходной файл данных
-

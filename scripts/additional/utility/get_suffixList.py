@@ -17,24 +17,47 @@ from typing import Dict, Optional
 from abc import ABC, abstractmethod
 import logging
 
-# ==================== НАСТРОЙКИ ====================
-CONFIG = {
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+from core.maintenance.config_manager import get_config
+
+# ==================== ДЕФОЛТНЫЕ НАСТРОЙКИ (legacy - используется в качестве fallback) ====================
+DEFAULTS = {
     # Основные директории
-    "DATA_DIR": Path("raw-data/path/to/public-suffix-list"),           # Директория для файлов
-    "BACKUP_DIR": Path("raw-data/path/to/backups"),                    # Директория для бэкапов
-    "LOG_DIR": Path("logs/additional/get_public_suffix_list"),        # Директория для логов
+    "DATA_DIR": Path("raw-data/ASN-db/public-suffix-list"),
+    "BACKUP_DIR": Path("raw-data/ASN-db/backups"),
+    "LOG_DIR": Path("logs/additional/get_public_suffix_list"),
 
     # Настройки TTL (в минутах)
-    "TTL_MINUTES": 3600,     # TTL для public_suffix_list.dat
+    "TTL_MINUTES": 3600,
 
     # Общие настройки
-    "MAX_BACKUPS": 3,              # Максимальное количество бэкапов
-    "DOWNLOAD_TIMEOUT": 30,        # Таймаут скачивания в секундах
-    "MIN_FILE_SIZE": 51200,        # Минимальный размер файла в байтах (50KB)
-    "LOG_LEVEL": "INFO",           # Уровень логирования (DEBUG, INFO, WARNING, ERROR)
+    "MAX_BACKUPS": 3,
+    "DOWNLOAD_TIMEOUT": 30,
+    "MIN_FILE_SIZE": 51200,
+    "LOG_LEVEL": "INFO",
 
-    # Настройки User-Agent (изменить под себя)
-    "USER_AGENT": "Mozilla/5.0 (compatible; PublicSuffixList-Updater/1.0; my-email@gmail.com)",
+    # User-Agent (нейтральный дефолт)
+    "USER_AGENT": "Mozilla/5.0 (compatible; PublicSuffixList-Updater/1.0; +https://example.com)",
 
     # Источники данных
     "PRIMARY_URL": "https://publicsuffix.org/list/public_suffix_list.dat",
@@ -43,6 +66,16 @@ CONFIG = {
     # Имя файла
     "FILENAME": "public_suffix_list.dat",
 }
+
+# ==================== ЗАГРУЗКА КОНФИГУРАЦИИ ====================
+# script_name без дефиса -> модульный YAML плоский, глобальный {get_suffixList: {...}}
+_yaml_config = get_config("get_suffixList")
+CONFIG = {**DEFAULTS, **_yaml_config}
+
+# Конвертация путей из строк (YAML) в Path
+for _path_key in ("DATA_DIR", "BACKUP_DIR", "LOG_DIR"):
+    if isinstance(CONFIG[_path_key], str):
+        CONFIG[_path_key] = Path(CONFIG[_path_key])
 
 # ==================== КЛАССЫ ДЛЯ РАБОТЫ С ФАЙЛАМИ ====================
 
@@ -425,9 +458,30 @@ class PublicSuffixUpdater:
 
 
 # ==================== ТОЧКА ВХОДА ====================
-
 if __name__ == "__main__":
-    # Настройка логирования
+    _module_cfg = _PROJECT_ROOT / "configs" / "modules" / "get_suffixList.yaml"
+    _global_cfg = _PROJECT_ROOT / "configs" / "config.yaml"
+
+    if _module_cfg.exists():
+        _source_display = "configs/modules/get_suffixList.yaml"
+    elif _global_cfg.exists():
+        _source_display = "configs/config.yaml"
+    else:
+        _source_display = None
+
+    _ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if _source_display:
+        print(
+            f"{_ts} - INFO - Конфигурация get_suffixList: "
+            f"источники — {_source_display}"
+        )
+    else:
+        print(
+            f"{_ts} - INFO - Конфигурация get_suffixList: "
+            f"источники не найдены, используются DEFAULTS"
+        )
+
+    # Настройки логирования
     script_name = Path(__file__).stem
     log_filename = f"{script_name}.log"
 
@@ -445,17 +499,11 @@ if __name__ == "__main__":
         handlers=[
             logging.FileHandler(log_path, encoding='utf-8'),
             logging.StreamHandler(sys.stdout)
-        ]
+        ],
+        force=True,
     )
 
     logger = logging.getLogger(__name__)
-
-    if CONFIG["USER_AGENT"] == "Mozilla/5.0 (compatible; PublicSuffixList-Updater/1.0; +https://example.com)":
-        logger.warning("=" * 60)
-        logger.warning("ВНИМАНИЕ: Используется стандартный User-Agent.")
-        logger.warning("Рекомендуется заменить USER_AGENT в конфигурации на свои данные:")
-        logger.warning('USER_AGENT: "Mozilla/5.0 (compatible; YourCompany-Updater/1.0; +https://yourcompany.com)"')
-        logger.warning("=" * 60)
 
     try:
         updater = PublicSuffixUpdater()
