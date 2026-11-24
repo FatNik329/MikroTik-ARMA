@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """
-Скрипт для скачивания и проверки MMDB базы ASN:
-1. iplocate.io
-2. ipinfo.io
+Скрипт для скачивания и проверки MMDB базы ASN от iplocate.io, ipinfo.io
 """
 
 import logging
@@ -16,29 +14,65 @@ import requests
 import maxminddb
 import json
 
-# Настройки скрипта
-CONFIG = {
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT: Optional[Path] = None
+_get_config = None
+
+try:
+    _PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+    if str(_PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(_PROJECT_ROOT))
+    # Модули core/
+    ## Определение конфигурации и параметров
+    from core.maintenance.config_manager import get_config as _get_config
+except Exception as _import_error:
+    # Деградация до DEFAULT_CONFIG (F.2)
+    _get_config = None
+    _CONFIG_IMPORT_ERROR = _import_error
+else:
+    _CONFIG_IMPORT_ERROR = None
+
+# Автоматическое определение имени лог файла
+script_name = Path(__file__).stem
+log_filename = f"{script_name}.log"
+
+# ========== DEFAULT_CONFIG (legacy - используется в качестве fallback, если YAML недоступен) ==========
+DEFAULT_CONFIG = {
     # Ожидаемые поля для базы в рамках системы MikroTik-ARMA (example): "AS15169":"Google LLC":"US"
     "SYSTEM_REQUIRED_FIELDS": ["asn", "org", "country_code"],
 
-    # Сервисы для скачивания MMDB баз (приоритет определяется порядком)
+    # Сервисы для скачивания MMDB баз (приоритет определяется порядком, в случае недоступности источника)
     "SERVICES": {
        "iplocate.io": {            # 1-й сервис для получения MMDB
             "urls": [
-                "https://www.iplocate.io/download/ip-to-asn.mmdb?apikey=<YOUR_API_KEY>&variant=daily",   # 1-й URL для загрузки
-                "https://github.com/iplocate/ip-address-databases/raw/refs/heads/main/ip-to-asn/ip-to-asn.mmdb?download=", # 2-й URL для загрузки
+                "https://www.iplocate.io/download/ip-to-asn.mmdb?apikey=<YOUR_API_KEY>",   # 1-й URL для загрузки
+                "https://github.com/iplocate/ip-address-databases/blob/main/ip-to-asn/ip-to-asn.mmdb", # 2-й URL для загрузки
             ],
             "field_mapping": {}
         },
+
         "ipinfo.io": {             # 2-й сервис для получения MMDB
             "urls": [
-                "https://ipinfo.io/data/ipinfo_lite.mmdb?token=<YOUR_API_KEY>"
+                "https://ipinfo.io/data/ipinfo_lite.mmdb?token=<YOUR_API_TOKEN>"
             ],
             "field_mapping": {
-                "org": "as_name",  # сопоставление полей: org (MikroTik-ARMA) -> as_name (ipinfo.io)
+                "org": "as_name",  # сопоставление полей: org -> as_name
             }
         },
-
     },
 
     # Пути для файлов
@@ -47,7 +81,7 @@ CONFIG = {
     "MMDB_FILENAME": "ip-to-asn.mmdb",  # Имя MMDB файла
 
     # Параметры бэкапов
-    "MAX_BACKUPS": 3,  # Максимальное количество хранимых бэкапов MMDB
+    "MAX_BACKUPS": 10,  # Максимальное количество хранимых бэкапов MMDB
 
     # Параметры скачивания
     "DOWNLOAD_TIMEOUT": 30,  # Таймаут скачивания в секундах
@@ -72,28 +106,197 @@ CONFIG = {
     ],
 }
 
-# Автоматическое определение имени лог файла
-script_name = Path(__file__).stem
-log_filename = f"{script_name}.log"
+# ========== ЗАГРУЗКА И НОРМАЛИЗАЦИЯ КОНФИГУРАЦИИ ==========
 
-# Создание директории для логов
-log_path = CONFIG["LOG_DIR"] / log_filename
-log_path.parent.mkdir(parents=True, exist_ok=True)
+def _deep_merge(base: Dict, override: Dict) -> Dict:
+    """
+    Рекурсивно сливает override поверх base.
+    dict + dict -> рекурсивный merge; всё остальное (включая list) -> override заменяет base.
+    """
+    result = dict(base)
+    for key, value in override.items():
+        if (
+            key in result
+            and isinstance(result[key], dict)
+            and isinstance(value, dict)
+        ):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
 
-# Настройка логирования
-log_level = getattr(logging, CONFIG["LOG_LEVEL"].upper(), logging.INFO)
 
+def _normalize_types(config: Dict) -> Dict:
+    """
+    Нормализация типов после YAML.
+    При неудаче — warning, значение остаётся как есть.
+    """
+    result = dict(config)
+
+    path_keys = ("MMDB_DIR", "BACKUP_DIR", "LOG_DIR")
+    int_keys = ("MIN_FILE_SIZE", "DOWNLOAD_TIMEOUT", "MAX_BACKUPS", "DEBUG_DUMP_RECORDS")
+    str_keys = ("MMDB_FILENAME", "LOG_LEVEL")
+
+    for key in path_keys:
+        if key not in result:
+            continue
+        value = result[key]
+        if isinstance(value, Path):
+            continue
+        try:
+            result[key] = Path(value)
+        except Exception as e:
+            logging.warning(f"Не удалось привести {key} к Path ({value!r}): {e}")
+
+    for key in int_keys:
+        if key not in result:
+            continue
+        value = result[key]
+        if isinstance(value, int) and not isinstance(value, bool):
+            continue
+        try:
+            result[key] = int(value)
+        except Exception as e:
+            logging.warning(f"Не удалось привести {key} к int ({value!r}): {e}")
+
+    for key in str_keys:
+        if key not in result:
+            continue
+        value = result[key]
+        if isinstance(value, str):
+            continue
+        try:
+            result[key] = str(value)
+        except Exception as e:
+            logging.warning(f"Не удалось привести {key} к str ({value!r}): {e}")
+
+    for key in ("SYSTEM_REQUIRED_FIELDS", "DEBUG_TEST_IPS"):
+        if key not in result:
+            continue
+        value = result[key]
+        if isinstance(value, list):
+            result[key] = [str(item) for item in value]
+        else:
+            logging.warning(f"{key} не является list ({type(value).__name__}), оставлено как есть")
+
+    # SERVICES: проверка dict
+    if "SERVICES" in result and not isinstance(result["SERVICES"], dict):
+        logging.warning("SERVICES не является dict, оставлено как есть")
+
+    return result
+
+
+def _replace_services(base: Dict, override: Dict) -> Dict:
+    """
+    Мержит base и override, но ключ SERVICES из override (если задан)
+    заменяет base["SERVICES"] полностью без рекурсивного мержа.
+    """
+    result = _deep_merge(base, override)
+    if isinstance(override.get("SERVICES"), dict):
+        # Порядок ключей = порядок в YAML (dict сохраняет порядок вставки)
+        result["SERVICES"] = dict(override["SERVICES"])
+    return result
+
+
+def load_config() -> Dict:
+    """
+    Загружает итоговую конфигурацию:
+      1) get_config(script_name) — если config_manager доступен
+      2) merge DEFAULT_CONFIG + yaml_config (SERVICES — atomic replace
+      3) _normalize_types()
+
+    При недоступности config_manager — деградация до DEFAULT_CONFIG.
+    """
+    yaml_config: Dict = {}
+
+    if _get_config is not None:
+        try:
+            yaml_config = _get_config(script_name) or {}
+            if not isinstance(yaml_config, dict):
+                logging.warning(
+                    f"get_config вернул не dict ({type(yaml_config).__name__}), "
+                    f"используется DEFAULT_CONFIG"
+                )
+                yaml_config = {}
+        except Exception as e:
+            logging.warning(
+                f"Ошибка получения конфигурации через config_manager: {e}. "
+                f"Используется DEFAULT_CONFIG."
+            )
+            yaml_config = {}
+    else:
+        logging.warning(
+            f"Не удалось загрузить config_manager ({_CONFIG_IMPORT_ERROR}). "
+            f"Используется DEFAULT_CONFIG."
+        )
+
+    if not yaml_config:
+        logging.warning(
+            f"Конфигурация для {script_name} не найдена или пуста. "
+            f"Используются значения DEFAULT_CONFIG."
+        )
+
+    merged = _replace_services(DEFAULT_CONFIG, yaml_config)
+    return _normalize_types(merged)
+
+def _reconfigure_root_logger(log_dir: Path, log_level: str) -> None:
+    """
+    Перенастройка root logger: файл + stderr + уровень.
+    """
+    log_path = Path(log_dir) / log_filename
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        logging.warning(f"Не удалось создать директорию логов {log_path.parent}: {e}")
+
+    level = getattr(logging, str(log_level).upper(), logging.INFO)
+
+    try:
+        logging.basicConfig(
+            level=level,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S',
+            handlers=[
+                logging.FileHandler(log_path, encoding='utf-8'),
+                logging.StreamHandler(sys.stdout),
+            ],
+            force=True,
+        )
+    except TypeError:
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            root.removeHandler(h)
+        root.setLevel(level)
+        formatter = logging.Formatter(
+            '%(asctime)s - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S',
+        )
+        try:
+            fh = logging.FileHandler(log_path, encoding='utf-8')
+            fh.setFormatter(formatter)
+            root.addHandler(fh)
+        except Exception as e:
+            logging.warning(f"Не удалось создать FileHandler {log_path}: {e}")
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(formatter)
+        root.addHandler(sh)
+
+
+# ========== ВРЕМЕННЫЙ ЛОГГЕР (stderr) ДО ЗАГРУЗКИ КОНФИГА ==========
+_temp_level = getattr(logging, str(DEFAULT_CONFIG["LOG_LEVEL"]).upper(), logging.INFO)
 logging.basicConfig(
-    level=log_level,
+    level=_temp_level,
     format='%(asctime)s - %(levelname)s - %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
-    handlers=[
-        logging.FileHandler(log_path, encoding='utf-8'),
-        logging.StreamHandler(sys.stdout)
-    ]
+    handlers=[logging.StreamHandler(sys.stderr)],
+    force=True,
 )
 
 logger = logging.getLogger(__name__)
+
+# Глобальная CONFIG (заполняется в main())
+CONFIG: Dict = {}
+
 
 class MMDBDownloader:
     """Скачивание и управление MMDB базой"""
@@ -131,7 +334,7 @@ class MMDBDownloader:
                               dump_debug_info: bool = False, source_url: Optional[str] = None) -> Dict:
         """Анализ структуры MMDB файла с опциональным выводом отладочной информации"""
         if not mmdb_path.exists():
-            logger.error(f"Файл для анализа не существует: {mmdb_path}")
+            logger.error(f"Ошибка - файл для анализа не существует: {mmdb_path}")
             return {}
 
         analysis_result = {
@@ -216,7 +419,7 @@ class MMDBDownloader:
                                             else:
                                                 missing_fields.append(system_field)
                                         else:
-                                            missing_fields.append(system_field)
+                                                    missing_fields.append(system_field)
 
                                 if missing_fields:
                                     missing_info = []
@@ -536,7 +739,7 @@ class MMDBDownloader:
                     logger.info(f"Проверка структуры пройдена: {valid_records}/{len(test_ips)} тестовых IP соответствуют системным требованиям")
                     return True
                 else:
-                    logger.error(f"Проверка структуры не пройдена: {valid_records}/{len(test_ips)} тестовых IP соответствуют системным требованиям")
+                    logger.error(f"Ошибка - проверка структуры не пройдена: {valid_records}/{len(test_ips)} тестовых IP соответствуют системным требованиям")
 
                     debug_records = self.config.get("DEBUG_DUMP_RECORDS", 0)
                     if debug_records > 0:
@@ -601,7 +804,7 @@ class MMDBDownloader:
                 break
 
         if not downloaded_file:
-            logger.error("Не удалось скачать файл ни из одного источника")
+            logger.error("Ошибка - не удалось скачать файл ни из одного источника")
             return False
 
         # Проверка структуры скачанного файла с учетом источника
@@ -657,7 +860,7 @@ class MMDBDownloader:
                 try:
                     shutil.copy2(backup_path, self.mmdb_path)
                 except Exception as restore_error:
-                    logger.error(f"Не удалось восстановить из бэкапа: {restore_error}")
+                    logger.error(f"Ошибка - не удалось восстановить из бэкапа: {restore_error}")
 
             return False
 
@@ -759,9 +962,18 @@ class MMDBDownloader:
 
         return examples
 
+
 def main():
     """Основная функция скрипта"""
+    global CONFIG
+
     try:
+        # Загрузка конфигурации
+        CONFIG = load_config()
+
+        # Реконфигурация root logger: файл + stderr
+        _reconfigure_root_logger(CONFIG["LOG_DIR"], CONFIG["LOG_LEVEL"])
+
         logger.info("\n")
         logger.info("=" * 62)
         logging.info("Запуск %s - скачивание и проверка MMDB базы", script_name)
@@ -807,6 +1019,7 @@ def main():
     except Exception as e:
         logger.error(f"Ошибка в скрипте: {e}", exc_info=True)
         return 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
