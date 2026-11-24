@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Скрипт для мониторинга температуры серверов через lm_sensors (должен быть установлен на проверяемом хосте).
+Скрипт для мониторинга температуры серверов через lm_sensors
 Автоматически определяет критические компоненты (CPU, GPU, Memory, SSD/HDD)
 и проверяет их температуру на предмет превышения пороговых значений.
 """
@@ -11,42 +11,33 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 
-# ===== КОНФИГУРАЦИЯ СКРИПТА =====
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
 
-# Учетные данные по умолчанию
-DEFAULT_USERNAME = 'MyUsername'
-DEFAULT_PASSWORD = 'MyPasswordUser'
 
-# Настройки подключения
-SSH_TIMEOUT = 6  # Таймаут подключения в секундах
-DEFAULT_PORT = 22  # Порт SSH по умолчанию
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-# Критические температурные пороги по умолчанию (в градусах Цельсия),
-DEFAULT_TEMP_THRESHOLDS = {
-    'cpu': 65.0,      # Процессор
-    'gpu': 65.0,      # Видеокарта
-    'memory': 65.0,   # Память
-    'ssd': 65.0,      # SSD
-    'nvme': 65.0,     # NVMe
-    'general': 70.0   # Общий порог для неизвестных компонентов
-}
-
-# Индивидуальные учетные данные для конкретных устройств
-# Формат: "IP": ("username", "password", SSH порт) - порт можно не указывать
-SPECIAL_CREDENTIALS = {
-    "192.168.0.100": ("User1", "PassUser1"),
-    "192.168.100.1": ("User2", "PassUser2"),
-}
-
-# Список устройств для мониторинга
-DEVICES = [
-    "192.168.0.100", # Server1 - example
-    "192.168.100.1", # Server2 - example
-]
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
 
 # ===== НАСТРОЙКА ЛОГИРОВАНИЯ =====
 
-script_name = Path(__file__).stem
+script_name = _SCRIPT_PATH.stem
 log_filename = f"{script_name}.log"
 log_path = Path(f'logs/additional/lm_sensors/{log_filename}')
 log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,11 +57,38 @@ logging.getLogger("paramiko").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+# ===== КОНФИГУРАЦИЯ СКРИПТА (legacy - загружается из YAML) =====
+
+CONFIG = get_config(script_name)
+
+# Дефолты — fallback, если ключ отсутствует в конфиге
+DEFAULT_USERNAME = CONFIG.get('default_username', 'MyUsername')
+DEFAULT_PASSWORD = CONFIG.get('default_password', 'MyPasswordUser')
+
+SSH_TIMEOUT  = CONFIG.get('ssh_timeout', 6)
+DEFAULT_PORT = CONFIG.get('default_port', 22)
+
+DEFAULT_TEMP_THRESHOLDS = CONFIG.get('default_temp_thresholds', {
+    'cpu': 85,
+    'gpu': 90,
+    'memory': 95,
+    'nvme': 70,
+    'ssd': 60,
+    'network': 70,
+    'general': 80,
+})
+
+# Формат: "IP": ["username", "password", порт]  (порт опционален)
+SPECIAL_CREDENTIALS = CONFIG.get('special_credentials', {})
+
+DEVICES = CONFIG.get('devices', [])
+
 # ===== КЛАСС ДЛЯ ОБРАБОТКИ ДАТЧИКОВ =====
 
 class TemperatureMonitor:
     def __init__(self, thresholds: Dict[str, float] = None):
-        self.thresholds = thresholds or DEFAULT_TEMP_THRESHOLDS
+        # Мерж с дефолтами
+        self.thresholds = {**DEFAULT_TEMP_THRESHOLDS, **(thresholds or {})}
         # Паттерны для идентификации компонентов
         self.component_patterns = {
             'cpu': ['k10temp', 'coretemp', 'cpu', 'Tctl', 'acpitz'],
@@ -136,12 +154,6 @@ class TemperatureMonitor:
                             }
                     except (ValueError, IndexError) as e:
                         logger.debug(f"Ошибка парсинга строки: {line} - {e}")
-
-        # Добавляем последний датчик
-        if current_sensor:
-            sensors_data.append(current_sensor)
-
-        return sensors_data
 
         # Добавляем последний датчик
         if current_sensor:
