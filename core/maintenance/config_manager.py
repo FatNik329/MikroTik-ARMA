@@ -5,8 +5,13 @@
     1. configs/config.yaml                — глобальный конфиг (низший приоритет)
     2. configs/modules/<module_name>.yaml — конфиг конкретного модуля (высший приоритет)
 
-Оба файла читаются всегда, результат мержится: модульный поверх глобального.
-Имя модуля и ключ скрипта выводятся из script_name формата '<module>-<Script>'.
+Поддерживаются два формата script_name:
+    '<module>-<Script>' — скрипт с дефисом.
+        Модульный файл: плоский, ключ верхнего уровня = <Script>.
+        Глобальный файл: {<module>: {<Script>: {...}}}.
+    '<module>'          — скрипт без дефиса (одиночный).
+        Модульный файл: плоский, весь файл = конфигурация скрипта.
+        Глобальный файл: {<module>: {...}} (без второго уровня).
 """
 
 import logging
@@ -20,23 +25,24 @@ DEFAULT_CONFIG_PATH = 'configs/config.yaml'
 DEFAULT_MODULES_DIR = 'configs/modules'
 
 
-def _split_script_name(script_name: str) -> Tuple[Optional[str], str]:
+def _split_script_name(script_name: str) -> Tuple[str, Optional[str]]:
     """
     Разбирает имя скрипта на имя модуля и ключ скрипта.
 
     'ip_analyst-ExampleScript1' -> ('ip_analyst', 'ExampleScript1')
-    'ExampleScript1'            -> (None, 'ExampleScript1')
+    'dns_fwd'                   -> ('dns_fwd', None)
 
     Args:
-        script_name: Полное имя скрипта (обычно __name__).
+        script_name: Полное имя скрипта (обычно __name__ или Path(__file__).stem).
 
     Returns:
-        Кортеж (module_name | None, script_key).
+        Кортеж (module_name, script_key | None).
+        script_key is None означает «одиночный скрипт модуля без дефиса».
     """
     if '-' in script_name:
         module_name, script_key = script_name.split('-', 1)
         return module_name, script_key
-    return None, script_name
+    return script_name, None
 
 
 def _load_yaml(path: Path) -> Dict[str, Any]:
@@ -67,42 +73,83 @@ def _load_yaml(path: Path) -> Dict[str, Any]:
     return data
 
 
-def _extract_script_config(
+def _extract_from_module_file(
     data: Dict[str, Any],
-    module_name: Optional[str],
-    script_key: str,
-    nested: bool,
-    source: Path,
+    script_key: Optional[str],
 ) -> Dict[str, Any]:
     """
-    Вырезает конфигурацию скрипта из уже прочитанного YAML-словаря.
+    Вырезает конфигурацию скрипта из модульного YAML (плоская структура).
+
+    Если script_key задан — берётся data[script_key].
+    Если script_key is None — весь файл считается конфигурацией скрипта.
 
     Args:
-        data: Содержимое YAML-файла.
-        module_name: Имя модуля (для вложенной структуры).
-        script_key: Ключ скрипта.
-        nested: True — структура {module: {script: {...}}} (config.yaml),
-                False — плоская {script: {...}} (модульный файл).
-        source: Путь к файлу (для логирования).
+        data: Содержимое модульного YAML-файла.
+        script_key: Ключ скрипта или None.
 
     Returns:
         Словарь параметров скрипта (может быть пустым).
     """
-    if nested:
-        if module_name is None:
-            return {}
-        module_section = data.get(module_name)
-        if not isinstance(module_section, dict):
-            return {}
-        script_section = module_section.get(script_key)
-    else:
-        script_section = data.get(script_key)
+    if script_key is None:
+        return dict(data)
 
+    script_section = data.get(script_key)
     if not isinstance(script_section, dict):
         return {}
-
     return dict(script_section)
 
+
+def _extract_from_global_file(
+    data: Dict[str, Any],
+    module_name: str,
+    script_key: Optional[str],
+) -> Dict[str, Any]:
+    """
+    Вырезает конфигурацию скрипта из глобального YAML (иерархическая структура).
+
+    script_key задан — берётся data[module_name][script_key].
+    script_key is None — берётся data[module_name] целиком.
+
+    Args:
+        data: Содержимое глобального YAML-файла.
+        module_name: Имя модуля.
+        script_key: Ключ скрипта или None.
+
+    Returns:
+        Словарь параметров скрипта (может быть пустым).
+    """
+    module_section = data.get(module_name)
+    if not isinstance(module_section, dict):
+        return {}
+
+    if script_key is None:
+        return dict(module_section)
+
+    script_section = module_section.get(script_key)
+    if not isinstance(script_section, dict):
+        return {}
+    return dict(script_section)
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Рекурсивно сливает override поверх base.
+
+    - dict + dict  -> рекурсивный merge
+    - всё остальное (включая list) -> override заменяет base целиком
+
+    Возвращает новый dict, не мутирует аргументы.
+    """
+    result = dict(base)
+    for key, value in override.items():
+        if (
+            key in result
+            and isinstance(result[key], dict)
+            and isinstance(value, dict)
+        ):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
 
 def get_config(
     script_name: str,
@@ -114,8 +161,12 @@ def get_config(
 
     Приоритет: configs/modules/<module>.yaml > configs/config.yaml.
 
+    Поддерживает два формата script_name:
+        '<module>-<Script>' — скрипт с дефисом.
+        '<module>'          — одиночный скрипт без дефиса.
+
     Args:
-        script_name: Полное имя скрипта (обычно __name__), формат '<module>-<Script>'.
+        script_name: Полное имя скрипта (обычно __name__ или Path(__file__).stem).
         config_path: Путь к глобальному YAML-конфигу.
         modules_dir: Директория с модульными YAML-конфигами.
 
@@ -124,53 +175,37 @@ def get_config(
     """
     module_name, script_key = _split_script_name(script_name)
 
-    if module_name is None:
-        logging.warning(
-            f"Не удалось выделить имя модуля из '{script_name}' "
-            f"(ожидается формат '<module>-<Script>'); "
-            f"модульный конфиг не будет прочитан"
-        )
-
     # --- Глобальный конфиг (низший приоритет) ---
     global_data = _load_yaml(Path(config_path))
-    global_config = _extract_script_config(
+    global_config = _extract_from_global_file(
         data=global_data,
         module_name=module_name,
         script_key=script_key,
-        nested=True,
-        source=Path(config_path),
     )
 
     # --- Модульный конфиг (высший приоритет) ---
-    module_config: Dict[str, Any] = {}
-    module_file: Optional[Path] = None
-    if module_name is not None:
-        module_file = Path(modules_dir) / f"{module_name}.yaml"
-        module_data = _load_yaml(module_file)
-        module_config = _extract_script_config(
-            data=module_data,
-            module_name=module_name,
-            script_key=script_key,
-            nested=False,
-            source=module_file,
-        )
+    module_file = Path(modules_dir) / f"{module_name}.yaml"
+    module_data = _load_yaml(module_file)
+    module_config = _extract_from_module_file(
+        data=module_data,
+        script_key=script_key,
+    )
 
-    # --- Merge: модульный поверх глобального ---
-    final_config = dict(global_config)
-    overridden = []
-    for key, value in module_config.items():
-        if key in final_config and final_config[key] != value:
-            overridden.append(key)
-        final_config[key] = value
+    # --- Merge: модульный поверх глобального (глубокий) ---
+    final_config = _deep_merge(global_config, module_config)
+    overridden = [
+        key for key, value in module_config.items()
+        if key in global_config and global_config[key] != value
+    ]
 
     # --- Логирование источников ---
     sources = []
     if global_config:
-        sources.append(f"{config_path}")
+        sources.append(config_path)
     if module_config:
         sources.append(str(module_file))
 
-    context = f"{module_name}/{script_key}" if module_name else script_key
+    context = f"{module_name}/{script_key}" if script_key else module_name
     if not sources:
         logging.warning(
             f"Конфигурация для {context} не найдена "
