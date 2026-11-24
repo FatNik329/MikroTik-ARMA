@@ -2,20 +2,45 @@
 Скрипт для автоматической генерации TXT-файлов с доменными именами и
 DNS-серверами в формате, совместимом с сервисом dnscrypt-proxy.
 """
-import yaml
 import logging
-from pathlib import Path
-from typing import Dict, List, Set, Optional, Any
 import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+import yaml
 import tldextract
 
-# ========== НАСТРОЙКА КОНФИГУРАЦИИ ==========
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
+
+
+# ========== НАСТРОЙКА КОНФИГУРАЦИИ (legacy - в качестве fallback) ==========
 DEFAULT_CONFIG = {
     # Путь к JSON отчету (автоматически на основе output_file)
     "json_report": True,  # Включить генерацию JSON отчета
 
     # Общие DNS серверы по умолчанию (будут использоваться если не указаны другие в "dns_overrides")
-    "default_dns_servers": ["77.88.8.8","9.9.9.9"],
+#    "default_dns_servers": ["212.49.103.2","212.49.118.2"],
+    "default_dns_servers": ["127.0.0.1:5353"],
 
     # Переопределение DNS серверов для категорий/доменов
     # Ключ: категория или домен (например: "ru", "cc", "example.com")
@@ -23,27 +48,25 @@ DEFAULT_CONFIG = {
     "dns_overrides": {
         # Примеры:
         # "ru": ["192.168.0.1", "192.168.0.100"],
-        # "example.com": ["192.168.0.50"],
+        # "example.com": ["9.9.9.9"],
     },
 
     # Основная категория для фильтрации (например: "ru", "cc", "org")
     # Если None или пустая строка - обрабатываются все категории
     "specific_category": [
-                      "ru", "xn--p1ai",             # TLD RUS
-                      "Github", "Yandex", "Amazon",  # ExampleService
-                     ], # None - все категории из YAML
+], # None - все категории
 
-    # Дополнительный домен для фильтрации (например: "example.com")
-    "specific_domain": ["example.com", "microsoft.com"], # None - все домены
+    # Конкретный домен для фильтрации (например: "example.com")
+    # Используется независимо от категории "specific_category"
+    "specific_domain": [
+], # 'none' - все домены
 
     # Пути к входным YAML файлам (filter-results-dns-catsort) (абсолютные или относительные)
     "input_files": [
-        "raw-data/TLD-List/DNS/filter-results-dns-catsort.yaml",              # TLD список
-        "raw-data/Service-List/DNS/filter-results-dns-catsort.yaml",          # Service список
     ],
 
     # Путь к выходному TXT файлу Forwarding
-    "output_file": "/path/to/dnscrypt-proxy/forwarding-rules.txt",
+    "output_file": "/etc/dnscrypt-proxy/forwarding-rules.txt",
 
     # Режим записи в выходной файл
     # "w" - перезаписать файл
@@ -57,7 +80,6 @@ _extractor = tldextract.TLDExtract(
     cache_dir="./cache/filter_results_dns/tldextract",    # постоянный каталог для кэша
     fallback_to_snapshot=True,                            # если сети/кэша нет — встроенный PSL
 )
-
 
 # ========== НАСТРОЙКА ЛОГИРОВАНИЯ ==========
 script_name = Path(__file__).stem
@@ -79,6 +101,44 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+def load_config() -> Dict[str, Any]:
+    """
+    Собирает итоговую конфигурацию скрипта.
+
+    Источники (по возрастанию приоритета):
+        1. DEFAULT_CONFIG (дефолты в этом файле)
+        2. configs/config.yaml (глобальный)
+        3. configs/modules/gen_filter_forwarding.yaml (модульный)
+
+    Merge плоский на уровне ключей верхнего уровня: значение из
+    get_config() целиком перекрывает соответствующее значение из
+    DEFAULT_CONFIG (списки и словари заменяются, а не мержатся).
+
+    Если конфиги не найдены (get_config вернул пустой dict) —
+    используется DEFAULT_CONFIG с предупреждением в лог.
+    """
+    final_config = dict(DEFAULT_CONFIG)
+
+    loaded = get_config(script_name)
+    if not loaded:
+        logger.warning(
+            "Конфигурация не найдена (configs/config.yaml, "
+            "configs/modules/%s.yaml). Используются DEFAULT_CONFIG.",
+            script_name,
+        )
+        return final_config
+
+    final_config.update(loaded)
+
+    # Информация о том, какие ключи реально пришли из конфига
+    overridden_keys = sorted(loaded.keys())
+    logger.debug(
+        "Итоговая конфигурация собрана. Ключи из конфига: %s",
+        ", ".join(overridden_keys) if overridden_keys else "(нет)",
+    )
+
+    return final_config
 
 class DomainProcessor:
     def __init__(self, config: Dict[str, Any]):
@@ -650,7 +710,8 @@ def main():
     logger.info("=" * 57)
 
     try:
-        processor = DomainProcessor(DEFAULT_CONFIG)
+        config = load_config()
+        processor = DomainProcessor(config)
 
         # Обработка файлов
         if not processor.process_all_files():
