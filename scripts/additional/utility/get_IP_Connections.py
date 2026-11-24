@@ -13,56 +13,70 @@ from typing import List, Set, Optional, Dict, Any
 from routeros_api import RouterOsApiPool
 from routeros_api.exceptions import RouterOsApiConnectionError, RouterOsApiCommunicationError
 
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
 
-# ===== КОНФИГУРАЦИЯ СКРИПТА =====
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
+
+# ===== КОНФИГУРАЦИЯ СКРИПТА (legacy - дефолты, переопределяемые из YAML) =====
 # Параметры по умолчанию
 DEFAULT_USERNAME = 'MyUsername'
 DEFAULT_PASSWORD = 'PasswordUsername'
 API_PORT = 8728                  # API port (8728)
 API_SSL_PORT = 8729              # API-SSL port (8729)
-SSL = True   # Use SSL (True/False)
+SSL = True                       # Use SSL (True/False)
 
-CLEANUP_DAYS = 180  # Удалять записи, которые не появлялись более N дней (last_seen)
+CLEANUP_DAYS = 180               # Удалять записи, которые не появлялись более N дней (last_seen)
 
 # Индивидуальные учетные данные и параметры для конкретных устройств
-# Формат: "IP": ("username", "password", SSL, API порт)
+# Формат: "IP": ["username", "password", SSL, порт]
 # Параметры SSL и порт опциональны
-SPECIAL_CREDENTIALS = {
-    "192.168.0.1": ("User1", "False", "PasswordUser1"),
-    "192.168.1.1": ("User2", "PasswordUser2"),
-    "192.168.2.1": ("User3", "False", "PasswordUser3"),
-}
+SPECIAL_CREDENTIALS: Dict[str, list] = {}
 
 # Список устройств для получения списка Connection
-DEVICES = [
-    "192.168.0.1",    # Connect-Example1
-    "192.168.1.1",    # Connect-Example2
-    "192.168.2.1",    # Connect-Example3
-]
+DEVICES: List[str] = []
 
 # Внешняя фильтрация
 ## Пути к файлам (можно указать 'none' для отключения фильтрации)
-ASN_FILTER = 'none'  # 'none' или 'path/to/results-as.json'
-DNS_FILTER = 'none' # 'none' или 'path/to/results-dns.yaml'
-OUTPUT_DIR = 'raw-data/list-IPServices/'   # Директория для выходных данных *.json
+ASN_FILTER = 'none'              # 'none' или 'path/to/results-as.json'
+DNS_FILTER = 'none'              # 'none' или 'path/to/results-dns.yaml'
+OUTPUT_DIR = 'raw-data/All-Conn-IPs/'  # Директория для выходных данных *.json
 
 # Фильтрация на уровне устройства (connections)
-SRC_ADDRESS = 'ALL' # Фильтр адреса источника (параметры: 'ALL' - все SRC-ADDRESS connections. Или IP адрес источника: '192.168.0.10' или порт ':53')
-DST_ADDRESS = 'ALL'  # Фильтр адреса назначения (параметры 'ALL' - все DST-ADDRESS connections. Или IP адрес источника: '1.1.1.1' или порт ':443')
-CONN_MARK = 'none-mark' # Фильтр Connection Mark (параметры: none-mark - все соединения, без маркировки. Или наименование Connection Mark).
+SRC_ADDRESS = 'ALL'              # 'ALL' | IP | ':port'
+DST_ADDRESS = 'ALL'              # 'ALL' | IP | ':port'
+CONN_MARK = 'none-mark'          # 'none-mark' | имя connection-mark
 
 # ===== КОД СКРИПТА =====
 
 # Автоматическое определение имени лог файла
-# Получает имя скрипта без расширения .py
-script_name = Path(__file__).stem  # Например: "get_IP_Connections-ExampleDevices"
+script_name = Path(__file__).stem
 log_filename = f"{script_name}.log"
 
-# Создание директории в logs (автоматическое имя из названия скрипта)
+# Создание директории в logs
 log_path = Path(f'logs/additional/get_IP_Connections/{log_filename}')
 log_path.parent.mkdir(parents=True, exist_ok=True)
 
-# Настройка логирования (имеется DEBUG)
+# Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -73,6 +87,28 @@ logging.basicConfig(
     ]
 )
 
+# ===== ЗАГРУЗКА КОНФИГУРАЦИИ =====
+_config = get_config(script_name)
+
+DEFAULT_USERNAME = _config.get('default_username', DEFAULT_USERNAME)
+DEFAULT_PASSWORD = _config.get('default_password', DEFAULT_PASSWORD)
+API_PORT = _config.get('api_port', API_PORT)
+API_SSL_PORT = _config.get('api_ssl_port', API_SSL_PORT)
+SSL = _config.get('ssl', SSL)
+CLEANUP_DAYS = _config.get('cleanup_days', CLEANUP_DAYS)
+
+SPECIAL_CREDENTIALS = _config.get('special_credentials', SPECIAL_CREDENTIALS) or {}
+DEVICES = _config.get('devices', DEVICES) or []
+
+ASN_FILTER = _config.get('asn_filter', ASN_FILTER)
+DNS_FILTER = _config.get('dns_filter', DNS_FILTER)
+OUTPUT_DIR = _config.get('output_dir', OUTPUT_DIR)
+
+SRC_ADDRESS = _config.get('src_address', SRC_ADDRESS)
+DST_ADDRESS = _config.get('dst_address', DST_ADDRESS)
+CONN_MARK = _config.get('conn_mark', CONN_MARK)
+
+# ===== КОД СКРИПТА =====
 def get_device_credentials(device_ip: str) -> tuple[str, str, bool, int]:
     """Получает учетные данные для конкретного устройства."""
     if device_ip in SPECIAL_CREDENTIALS:
