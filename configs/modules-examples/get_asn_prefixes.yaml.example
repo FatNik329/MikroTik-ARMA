@@ -9,7 +9,7 @@ BACKUP_DIR: "raw-data/ASN-db/backups"         # Директория для бэ
 LOG_DIR: "logs/additional/get_asn_prefixes"   # Директория для логов
 
 # TTL файлов (в минутах)
-TABLE_TTL_MINUTES: 300      # TTL для table.jsonl
+TABLE_TTL_MINUTES: 1440      # TTL для table.jsonl
 ASNS_TTL_MINUTES: 1440      # TTL для asns.csv
 
 # Общие настройки

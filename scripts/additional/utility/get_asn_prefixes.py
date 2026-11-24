@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
-Скрипт для скачивания и обновления данных о ASN (ASN Name export) и префиксах (Table visibility export)  с bgp.tools
+Скрипт для скачивания и обновления данных о ASN (ASN Name export) и префиксах
+(Table visibility export) с bgp.tools.
+
+Конфигурация вынесена в YAML и загружается через core/maintenance/config_manager:
+    configs/modules/get_asn_prefixes.yaml — параметры скрипта (высший приоритет)
+    configs/config.yaml                    — глобальный конфиг (низший приоритет)
 """
 
 import sys
@@ -8,19 +13,51 @@ import json
 import csv
 import hashlib
 import shutil
-import requests
+import logging
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple, Any
-from abc import ABC, abstractmethod
-import logging
+from typing import Dict, Optional, Any
 
-# ==================== НАСТРОЙКИ ====================
-CONFIG = {
-    # Основные директории
-    "DATA_DIR": Path("raw-data/exampleData"),           # Директория для файлов
-    "BACKUP_DIR": Path("raw-data/exampleData/backups"),          # Директория для бэкапов
-    "LOG_DIR": Path("logs/additional/get_asn_prefixes"),    # Директория для логов
+import requests
+
+
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config, _deep_merge
+
+
+# ==================== ЛОГГЕР ====================
+logger = logging.getLogger(__name__)
+
+
+# ==================== НАСТРОЙКИ (legacy - fallback-дефолты) ====================
+# Значения по умолчанию. Переопределяются YAML-конфигурацией
+# (configs/modules/get_asn_prefixes.yaml и configs/config.yaml).
+DEFAULT_CONFIG: Dict[str, Any] = {
+    # Основные директории (строки; конвертируются в Path в _load_config)
+    "DATA_DIR": "raw-data/ASN-db/prefixes",           # Директория для файлов
+    "BACKUP_DIR": "raw-data/ASN-db/backups",          # Директория для бэкапов
+    "LOG_DIR": "logs/additional/get_asn_prefixes",    # Директория для логов
 
     # Настройки TTL (в минутах)
     "TABLE_TTL_MINUTES": 300,     # TTL для table.jsonl
@@ -28,13 +65,39 @@ CONFIG = {
 
     # Общие настройки
     "MAX_BACKUPS": 3,             # Максимальное количество бэкапов
-    "DOWNLOAD_TIMEOUT": 30,        # Таймаут скачивания в секундах
-    "MIN_FILE_SIZE": 1024,         # Минимальный размер файла в байтах (1KB)
-    "LOG_LEVEL": "INFO",           # Уровень логирования (DEBUG, INFO, WARNING, ERROR)
+    "DOWNLOAD_TIMEOUT": 30,       # Таймаут скачивания в секундах
+    "MIN_FILE_SIZE": 1024,        # Минимальный размер файла в байтах (1KB)
+    "LOG_LEVEL": "INFO",          # Уровень логирования (DEBUG, INFO, WARNING, ERROR)
 
     # Настройки User-Agent (обязательно для bgp.tools)
-    "USER_AGENT": "MikroTik-ARMA - bgp.tools - example@gmail.com",  # !Заменить на свои данные
+    "USER_AGENT": "Project: MikroTik-ARMA",  # !Заменить на свои данные
+
+    # URL-ы источников
+    "URLS": {
+        "prefixes": "https://bgp.tools/table.jsonl",
+        "asns": "https://bgp.tools/asns.csv",
+    },
 }
+
+
+def _load_config() -> Dict[str, Any]:
+    """
+    Загружает конфигурацию скрипта через config_manager и накатывает её
+    поверх fallback-дефолтов (DEFAULT_CONFIG).
+
+    Пути (DATA_DIR, BACKUP_DIR, LOG_DIR) нормализуются в Path.
+
+    Returns:
+        Итоговый словарь параметров.
+    """
+    user_config = get_config(Path(__file__).stem)
+    config = _deep_merge(DEFAULT_CONFIG, user_config)
+
+    for key in ("DATA_DIR", "BACKUP_DIR", "LOG_DIR"):
+        config[key] = Path(config[key])
+
+    return config
+
 
 # ==================== КЛАССЫ ДЛЯ РАБОТЫ С ФАЙЛАМИ ====================
 
@@ -170,24 +233,21 @@ class FileManager:
 
 
 # ==================== КЛАСС ДЛЯ РАБОТЫ С BGP.TOOLS ====================
-
 class BGPToolsService:
     """Класс для работы с сервисом bgp.tools"""
 
-    def __init__(self, file_manager: FileManager):
-        self.file_manager = file_manager
-        self.urls = {
-            "prefixes": "https://bgp.tools/table.jsonl",
-            "asns": "https://bgp.tools/asns.csv"
-        }
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.urls = config["URLS"]
 
     def _get_headers(self) -> Dict[str, str]:
         """Получение HTTP заголовков для запросов"""
         headers = {}
 
-        if CONFIG.get("USER_AGENT"):
-            headers["User-Agent"] = CONFIG["USER_AGENT"]
-            logger.debug(f"Используется User-Agent: {CONFIG['USER_AGENT']}")
+        user_agent = self.config.get("USER_AGENT")
+        if user_agent:
+            headers["User-Agent"] = user_agent
+            logger.debug(f"Используется User-Agent: {user_agent}")
         else:
             logger.warning("User-Agent не настроен! Сервис может блокировать запросы.")
 
@@ -201,7 +261,7 @@ class BGPToolsService:
             headers = self._get_headers()
             response = requests.get(
                 url,
-                timeout=CONFIG["DOWNLOAD_TIMEOUT"],
+                timeout=self.config["DOWNLOAD_TIMEOUT"],
                 stream=True,
                 headers=headers
             )
@@ -341,18 +401,19 @@ class BGPToolsService:
 class ASNPrefixesUpdater:
     """Основной класс для обновления данных ASN и префиксов"""
 
-    def __init__(self):
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
         self.file_manager = FileManager(
-            data_dir=CONFIG["DATA_DIR"],
-            backup_dir=CONFIG["BACKUP_DIR"],
-            max_backups=CONFIG["MAX_BACKUPS"]
+            data_dir=config["DATA_DIR"],
+            backup_dir=config["BACKUP_DIR"],
+            max_backups=config["MAX_BACKUPS"]
         )
-        self.service = BGPToolsService(self.file_manager)
+        self.service = BGPToolsService(config)
 
     def _update_file(self, file_type: str, filename: str, ttl_minutes: int,
                      validator_func, downloader_func) -> bool:
         """Универсальный метод для обновления файла"""
-        file_path = CONFIG["DATA_DIR"] / filename
+        file_path = self.config["DATA_DIR"] / filename
 
         # Проверяет TTL
         if self.file_manager.is_fresh(file_path, ttl_minutes):
@@ -371,8 +432,8 @@ class ASNPrefixesUpdater:
             return False
 
         # Проверяет минимальный размер
-        if file_path.stat().st_size < CONFIG["MIN_FILE_SIZE"]:
-            logger.error(f"Файл недостаточного размера: {file_path.stat().st_size} байт (мин: {CONFIG['MIN_FILE_SIZE']})")
+        if file_path.stat().st_size < self.config["MIN_FILE_SIZE"]:
+            logger.error(f"Файл недостаточного размера: {file_path.stat().st_size} байт (мин: {self.config['MIN_FILE_SIZE']})")
             if backup_path:
                 logger.info("Восстанавление предыдущей версии из бэкапа")
                 self.file_manager.restore_backup(file_path)
@@ -399,7 +460,7 @@ class ASNPrefixesUpdater:
         return self._update_file(
             file_type="prefixes",
             filename="table.jsonl",
-            ttl_minutes=CONFIG["TABLE_TTL_MINUTES"],
+            ttl_minutes=self.config["TABLE_TTL_MINUTES"],
             validator_func=self.service.validate_prefixes,
             downloader_func=self.service.download_prefixes
         )
@@ -411,7 +472,7 @@ class ASNPrefixesUpdater:
         return self._update_file(
             file_type="asns",
             filename="asns.csv",
-            ttl_minutes=CONFIG["ASNS_TTL_MINUTES"],
+            ttl_minutes=self.config["ASNS_TTL_MINUTES"],
             validator_func=self.service.validate_asns,
             downloader_func=self.service.download_asns
         )
@@ -424,14 +485,14 @@ class ASNPrefixesUpdater:
 
         # Вывод конфигурации
         logger.info("Текущая конфигурация:")
-        logger.info(f"  DATA_DIR: {CONFIG['DATA_DIR']}")
-        logger.info(f"  BACKUP_DIR: {CONFIG['BACKUP_DIR']}")
-        logger.info(f"  TABLE_TTL: {CONFIG['TABLE_TTL_MINUTES']} мин")
-        logger.info(f"  ASNS_TTL: {CONFIG['ASNS_TTL_MINUTES']} мин")
-        logger.info(f"  MAX_BACKUPS: {CONFIG['MAX_BACKUPS']}")
-        logger.info(f"  DOWNLOAD_TIMEOUT: {CONFIG['DOWNLOAD_TIMEOUT']} сек")
-        logger.info(f"  MIN_FILE_SIZE: {CONFIG['MIN_FILE_SIZE']} байт")
-        logger.info(f"  USER_AGENT: {CONFIG['USER_AGENT']}")
+        logger.info(f"  DATA_DIR: {self.config['DATA_DIR']}")
+        logger.info(f"  BACKUP_DIR: {self.config['BACKUP_DIR']}")
+        logger.info(f"  TABLE_TTL: {self.config['TABLE_TTL_MINUTES']} мин")
+        logger.info(f"  ASNS_TTL: {self.config['ASNS_TTL_MINUTES']} мин")
+        logger.info(f"  MAX_BACKUPS: {self.config['MAX_BACKUPS']}")
+        logger.info(f"  DOWNLOAD_TIMEOUT: {self.config['DOWNLOAD_TIMEOUT']} сек")
+        logger.info(f"  MIN_FILE_SIZE: {self.config['MIN_FILE_SIZE']} байт")
+        logger.info(f"  USER_AGENT: {self.config['USER_AGENT']}")
         logger.info("=" * 73)
 
         prefixes_success = self.update_prefixes()
@@ -454,17 +515,16 @@ class ASNPrefixesUpdater:
 
 # ==================== ТОЧКА ВХОДА ====================
 
-if __name__ == "__main__":
-    # Настройка логирования
-    script_name = Path(__file__).stem
-    log_filename = f"{script_name}.log"
-
-    # Создание директории для логов
-    log_path = CONFIG["LOG_DIR"] / log_filename
+def _setup_logging(config: Dict[str, Any]) -> None:
+    """
+    Настраивает логирование: FileHandler + StreamHandler.
+    Уровень и директория берутся из конфигурации.
+    """
+    log_filename = f"{Path(__file__).stem}.log"
+    log_path = config["LOG_DIR"] / log_filename
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Настройка логирования
-    log_level = getattr(logging, CONFIG["LOG_LEVEL"].upper(), logging.INFO)
+    log_level = getattr(logging, config["LOG_LEVEL"].upper(), logging.INFO)
 
     logging.basicConfig(
         level=log_level,
@@ -473,13 +533,33 @@ if __name__ == "__main__":
         handlers=[
             logging.FileHandler(log_path, encoding='utf-8'),
             logging.StreamHandler(sys.stdout)
-        ]
+        ],
+        force=True,
     )
 
-    logger = logging.getLogger(__name__)
+
+if __name__ == "__main__":
+    # промежуточное логирование
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+        handlers=[logging.StreamHandler(sys.stdout)],
+    )
+
+    # загрузка конфигурации
+    # get_config() внутри логирует источники (INFO)
+    config = _load_config()
+
+    # переконфигурация логирования (FileHandler + StreamHandler)
+    _setup_logging(config)
 
     # Проверка настройки User-Agent
-    if CONFIG["USER_AGENT"] in ["MikroTik-ARMA - bgp.tools - example@gmail.com", ""]:
+    if config["USER_AGENT"] in [
+        "MikroTik-ARMA - bgp.tools - example@gmail.com",
+        "Project: MikroTik-ARMA",
+        "",
+    ]:
         logger.warning("=" * 60)
         logger.warning("ВНИМАНИЕ: Используется стандартный User-Agent.")
         logger.warning("Замените USER_AGENT в конфигурации на свои данные:")
@@ -488,7 +568,7 @@ if __name__ == "__main__":
 
     # Запуск основного процесса
     try:
-        updater = ASNPrefixesUpdater()
+        updater = ASNPrefixesUpdater(config)
         success = updater.run()
         sys.exit(0 if success else 1)
     except KeyboardInterrupt:
