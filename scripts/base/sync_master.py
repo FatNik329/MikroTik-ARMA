@@ -9,6 +9,32 @@ from routeros_api.exceptions import RouterOsApiConnectionError, RouterOsApiCommu
 import ssl
 import yaml
 
+import sys
+
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
+
 # Режимы синхронизации
 VALID_MODES = ["domains", "ips", "asn", "dom-asn", "ips-asn", "dns-fwd"]
 
@@ -65,14 +91,18 @@ def setup_logging(config):
         handlers=[
             logging.FileHandler(log_path),
             logging.StreamHandler()
-        ]
+        ],
+        force=True,
     )
 
 def load_config():
     """Загрузка конфигурационных файлов с валидацией"""
     try:
-        with open("configs/config.yaml") as f:
-            config = yaml.safe_load(f)
+        # Конфигурация скрипта: configs/config.yaml + configs/modules/sync_master.yaml
+        # (модульный файл имеет приоритет, глубокий merge).
+        # get_config('sync_master') возвращает содержимое секции sync_master
+        # без обёртки — оборачивает обратно для обратной совместимости.
+        config = {"sync_master": get_config("sync_master")}
 
         validate_config(config)
 
@@ -341,6 +371,7 @@ def get_current_dns_entries(api, list_name):
         dns_resource = api.get_resource('/ip/dns/static')
         items = dns_resource.get()
         for item in items:
+            # Фильтрует только записи типа FWD конкретного address-list
             if (item.get('type') == 'FWD' and
                 'id' in item and
                 'name' in item and
@@ -1005,6 +1036,16 @@ def process_device(device_id, device_config, list_name, config, args):
 
 def main():
     args = parse_args()
+    config, mikrotik_config = load_config()
+    setup_logging(config)
+
+    # Информация об источниках конфигурации — только в консоль, без файла лога.
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+
     config, mikrotik_config = load_config()
     setup_logging(config)
 
