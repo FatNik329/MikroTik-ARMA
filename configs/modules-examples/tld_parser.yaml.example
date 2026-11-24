@@ -12,8 +12,8 @@ paths:
 
 # Настройка URL скачивания
 download:
-#HTML источник IANA -> https://www.iana.org/domains/root/db
-#TXT источник IANA -> https://data.iana.org/TLD/tlds-alpha-by-domain.txt
+#1. HTML источник IANA -> https://www.iana.org/domains/root/db
+#2. TXT источник IANA -> https://data.iana.org/TLD/tlds-alpha-by-domain.txt
   url: "https://data.iana.org/TLD/tlds-alpha-by-domain.txt"                       # URL для скачивания TLD
   timeout: 30                                                                     # Таймаут скачивания
 
