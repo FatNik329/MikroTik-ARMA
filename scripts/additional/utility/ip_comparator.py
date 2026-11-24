@@ -7,43 +7,75 @@
 Поддерживает IP-адреса как с маской и без маски.
 """
 
-import os
 import logging
 import ipaddress
+import sys
 from pathlib import Path
-from datetime import datetime
 from typing import Dict, Set, List, Union, Optional, Tuple
 import time
-from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 
-# ==================== НАСТРОЙКИ ====================
-# Укажите список абсолютных путей до директорий с TXT файлами (примеры)
-DIRECTORIES_PATHS = [
-    "raw-data/ExampleList1/RouteList/",
-    "raw-data/ExampleList2/RouteList/",
-    "raw-data/ExampleList3/RouteList/",
-]
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
 
-# Уровень логирования (DEBUG - детальный, INFO - только ключевые моменты)
-LOG_LEVEL = logging.INFO
 
-# Проверка вхождения IP в подсети между директориями
-MEMBERSHIP_CHECK = False  # True - включить, False - отключить
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-# Количество потоков для чтения файлов (0 - отключить многопоточность)
-THREAD_POOL_SIZE = 4  # Рекомендуемые значения: 2, 4, 8
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
+
+# ==================== НАСТРОЙКИ (legacy - используется в качестве Fallback) ====================
+# Значения по умолчанию. Переопределяются конфигом:
+#   configs/config.yaml (низший приоритет)
+#   configs/modules/ip_comparator.yaml (высший приоритет)
+DEFAULTS = {
+    "directories_paths": [
+        "raw-data/notSNG/RouteList/",
+        "raw-data/Russia-Domain/RouteList/",
+        "raw-data/ExampleList/TXT/",
+    ],
+    "log_level": "INFO",
+    "membership_check": False,
+    "thread_pool_size": 16,
+    "recursive": True,
+    "use_threading": True,
+}
 # ==================================================
 
 class IPComparator:
     """Класс для сравнения IP-адресов в файлах"""
 
-    def __init__(self, directories_paths: List[str], recursive: bool = True, use_threading: bool = True):
+    def __init__(
+        self,
+        directories_paths: List[str],
+        recursive: bool = True,
+        use_threading: bool = True,
+        log_level: str = "INFO",
+        membership_check: bool = False,
+        thread_pool_size: int = 16,
+    ):
         self.directories_paths = [Path(path) for path in directories_paths]
         self.recursive = recursive
-        self.use_threading = use_threading and THREAD_POOL_SIZE > 0
-        self.thread_pool_size = THREAD_POOL_SIZE if use_threading else 0
+        self.log_level = log_level
+        self.membership_check = membership_check
+        self.thread_pool_size = thread_pool_size if use_threading else 0
+        self.use_threading = use_threading and self.thread_pool_size > 0
 
         self.files_data: Dict[str, Set[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]] = {}
         self.directory_files_data: Dict[str, Dict[str, Set[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]]] = {}
@@ -70,14 +102,17 @@ class IPComparator:
         log_path = Path(f'logs/additional/{script_name}/{log_filename}')
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
+        numeric_level = getattr(logging, str(self.log_level).upper(), logging.INFO)
+
         logging.basicConfig(
-            level=LOG_LEVEL,
+            level=numeric_level,
             format='%(asctime)s - %(levelname)s - %(message)s',
             datefmt='%Y-%m-%d %H:%M:%S',
             handlers=[
                 logging.FileHandler(log_path, encoding='utf-8'),
                 logging.StreamHandler()
-            ]
+            ],
+            force=True,
         )
 
         logging.debug(f"Лог-файл: {log_path}")
@@ -369,7 +404,7 @@ class IPComparator:
         else:
             logging.info("------ Пересечений адресов между листами не обнаружено ------")
 
-        if MEMBERSHIP_CHECK:
+        if self.membership_check:
             self.check_membership_across_directories()
 
         return bool(cross_dir_ips)
@@ -583,7 +618,7 @@ class IPComparator:
         logging.info("=" * 61)
         logging.info("------------ ПАРАМЕТРЫ ЗАПУСКА ------------")
         logging.info(f"Версии IP: IPv4 и IPv6")
-        logging.info(f"Проверка вхождения в подсети: {MEMBERSHIP_CHECK}")
+        logging.info(f"Проверка вхождения в подсети: {self.membership_check}")
         logging.info(f"Многопоточное чтение: {'ВКЛЮЧЕНО' if self.use_threading else 'ОТКЛЮЧЕНО'}")
         if self.use_threading:
             logging.info(f"Количество потоков: {self.thread_pool_size}")
@@ -595,7 +630,7 @@ class IPComparator:
 
         if self.load_files():
             logging.info("=" * 43)
-            has_intersections = self.compare_across_directories()
+            self.compare_across_directories()
             self.compare_files_debug()
         else:
             logging.error("Не удалось загрузить файлы для сравнения")
@@ -613,14 +648,32 @@ class IPComparator:
 
 def main():
     """Главная функция"""
-    if not DIRECTORIES_PATHS or len(DIRECTORIES_PATHS) < 2:
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+
+    script_name = Path(__file__).stem  # "ip_comparator"
+    cfg = get_config(script_name)
+
+    # Конфиг переопределяет дефолты
+    final = {**DEFAULTS, **{k: v for k, v in cfg.items() if v is not None}}
+
+    directories_paths = final["directories_paths"]
+    if not directories_paths or len(directories_paths) < 2:
         logging.error("Требуется минимум 2 директории для сравнения.")
         return
 
-    comparator = IPComparator(DIRECTORIES_PATHS, True, True)
+    comparator = IPComparator(
+        directories_paths=directories_paths,
+        recursive=final["recursive"],
+        use_threading=final["use_threading"],
+        log_level=final["log_level"],
+        membership_check=final["membership_check"],
+        thread_pool_size=final["thread_pool_size"],
+    )
     comparator.run()
-
 
 if __name__ == "__main__":
     main()
-  
