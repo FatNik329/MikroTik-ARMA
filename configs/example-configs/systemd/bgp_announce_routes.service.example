@@ -5,11 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=<change_user>
-Group=<change_user>
-WorkingDirectory=/path/to/MikroTik-ARMA
+User=<YOUR_USERNAME> #<- изменить
+Group=<YOUR_USERNAME> #<- изменить
+WorkingDirectory=/path/to/MikroTik-ARMA #<- изменить
 
-# Активация виртуального окружения и запуск (изменить при необходимости)
+# Активация виртуального окружения и запуск (изменить путь при необходимости)
 ExecStart=/path/to/MikroTik-ARMA/env/bin/exabgp /path/to/MikroTik-ARMA/configs/exabgp.conf
 
 # Перезапуск при падении

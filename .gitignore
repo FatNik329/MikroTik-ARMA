@@ -1,8 +1,15 @@
 # Ignore Directory
 cache/
 configs/AddressLists
+configs/modules
 raw-data/
 output-data/
 logs/
 env/
 security/
+
+# Ignore Files
+configs/config.yaml
+configs/address_lists.yaml
+run.sh
+*.yaml

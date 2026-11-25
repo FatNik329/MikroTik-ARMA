@@ -1,0 +1,27 @@
+[Unit]
+Description=MikroTik-ARMA: DNS Logs Collector
+After=network.target dnscrypt-server.service
+
+[Service]
+Type=simple
+User=<YOUR_USERNAME>   #<- изменить
+Group=<YOUR_USERNAME>  #<- изменить
+WorkingDirectory=/path/to/MikroTik-ARMA #<- изменить
+
+# Активация виртуального окружения и запуск (изменить путь при необходимости)
+ExecStart=/path/to/MikroTik-ARMA/env/bin/python3 /path/to/MikroTik-ARMA/scripts/daemon/dns_logs_collector.py
+
+# Перезапуск при падении
+Restart=on-failure
+RestartSec=10
+
+# Логирование
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=arma-dns-collector
+
+# Ограничения безопасности (опционально)
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,134 +1,155 @@
 #!/bin/bash
 # === Скрипт установки для MikroTik-ARMA ===
+set -euo pipefail
 
-set -e
-
-# PART1 - установка виртуального окружения (Python)
+# Запуск из директории проекта
+cd "$(dirname "$0")"
 
 venv_name="env"
 
-# Проверяет, существует ли виртуальное окружение в директории
+# =================================================
+# PART0 - проверка окружения
+# =================================================
+echo "🔍 Проверка окружения..."
+
+command -v python3 >/dev/null 2>&1 || {
+    echo "❌ python3 не найден. Установите Python 3 (Debian: sudo apt install python3)."
+    exit 1
+}
+
+# Проверка Python 3
+    python3 -c 'import sys; sys.exit(0 if sys.version_info.major == 3 else 1)' || {
+    echo "❌ python3 не является Python 3."
+    exit 1
+}
+
+# Проверка модуля venv (ставится отдельным пакетом)
+    python3 -c 'import venv' 2>/dev/null || {
+    echo "❌ Модуль venv недоступен. Установите: sudo apt install python3-venv"
+    exit 1
+}
+
+[ -f requirements.txt ] || {
+    echo "❌ requirements.txt не найден в $(pwd)"
+    exit 1
+}
+
+echo "✅ Python: $(python3 --version)"
+
+# =================================================
+# PART1 - проверка и установка зависимостей проекта
+# =================================================
+
+# Если venv присутствует, но битый (нет bin/pip) — считает отсутствующим
+if [ -d "$venv_name" ] && [ ! -x "$venv_name/bin/pip" ]; then
+    echo "⚠️ Виртуальное окружение '$venv_name' повреждено (нет bin/pip). Пересоздаём..."
+    rm -rf "$venv_name"
+fi
+
 if [ -d "$venv_name" ]; then
     echo "⚠️ Виртуальное окружение '$venv_name' уже существует."
-    read -p "Пересоздать? (y/N) " rebuild
+    read -r -p "Пересоздать? (y/N) " rebuild || rebuild=""
     if [[ "$rebuild" =~ ^[Yy]$ ]]; then
         rm -rf "$venv_name"
     else
-        echo "Обновляем зависимости в существующем окружении..."
+        echo "📦 Обновляем зависимости в существующем окружении..."
         "$venv_name/bin/pip" install -U -r requirements.txt
     fi
 fi
 
-# Создаёт виртуальное окружение (если отсутствует)
+# Создаём venv, при отсутствии
 if [ ! -d "$venv_name" ]; then
     echo "🛠 Создаётся виртуальное окружение '$venv_name'..."
     python3 -m venv "$venv_name"
 
-    # Устанавливаем зависимости
     echo "📦 Установка зависимостей из requirements.txt..."
-    "$venv_name/bin/pip" install -U pip setuptools wheel  # Обновляет базовые инструменты
+    "$venv_name/bin/pip" install -U pip setuptools wheel
     "$venv_name/bin/pip" install -r requirements.txt
 fi
 
+# ============================================
+# PART2 - создание основных директорий проекта
+# ============================================
+echo "📁 Создание структуры директорий проекта..."
 
-# PART2 - создание основных директории проекта
-echo "📁 Создание структуры директорий проекта"
-mkdir -p security cache cache/bgp_announce_routes cache/filter_results_dns raw-data output-data configs/AddressLists logs/base logs/additional logs/helper
+dirs=(
+    configs/modules
+    security
+    cache
+    cache/bgp_announce_routes
+    cache/filter_results_dns
+    cache/converter_addressLists
+    cache/dns_fwd
+    cache/fetch_as
+    cache/main_start
+    raw-data
+    output-data
+    configs/AddressLists
+    logs/base
+    logs/additional
+    logs/helper
+)
+mkdir -p -v "${dirs[@]}"
 echo "✅ Директории созданы"
 
-# и файлов c чувствительными данными (mikrotik.yaml, notify.yaml)
-## Создание security/mikrotik.yaml
-echo "⚙️ Создание security/mikrotik.yaml - с шаблонным заполнением"
-cat > security/mikrotik.yaml <<EOF
-# Данное заполнение является примером рабочей конфигурации
-devices:
-  master1: # Раздел настроек для Master устройств. 1-й master
-    name: "DescriptionMaster1"     # Удобочитаемое имя - описание
-    host: 192.168.0.1              # IP адрес подключения
-    username: "<Your_username_Master1>"               # Имя пользователя для подключения
-    password: "<Password_username_Master1>"    # Пароль пользователя
-    type_auth:            # Раздел настроек авторизации. Опциональный, более приоритетный, чем configs/config.yaml
-      use_ssl: true       # Использовать SSL для подключения к конкретному устройству
-    type_mode: "ips-asn"  # Режим синхронизации устройства. Опциональный, но более приоритетный, чем configs/config.yaml
-    settings:             # Раздел индивидуальных доп. настроек для Master устройства. Опциональные.
-      batch_size: 1500    # Переопределение общего batch_size (скорость добавления адресов)
-      update_delay: 0.1   # Задержка между добавляемыми адресами
-      list_name: ["ExampleList", "BlockingService"] # Параметр определения AddressList для синхронизации. Опциональный, более приоритетный, чем configs/address_lists.yaml
-    slaves:                             # Раздел настроек Slave устройств
-      - name: "DescriptionSlave1"       # Удобочитаемое имя - описание. 1-й slave
-        host: 192.168.1.1               # IP адрес подключения
-        username: "<Your_username_Slave1>"          # Имя пользователя для подключения
-        password: "<Password_username_Slave1>"     # Пароль пользователя
-        type_auth:            # Раздел настроек авторизации. Опциональный, более приоритетный, чем configs/config.yaml
-          use_ssl: true       # Использовать SSL для подключения к конкретному устройству.
-        settings:             # Раздел доп. настроек для Slave устройства
-          batch_size: 1500    # Переопределение общего batch_size (скорость добавления адресов)
-          update_delay: 0.1   # Задержка между добавляемыми адресами
-        list_sync: ["TestLists", "ExampleList"]      # Список Address Lists для синxронизации с Master устройством
-      - name: "DescriptionSlave2"      # 2-й slave
-        host: 10.10.10.100
-        username: "<Your_username_Slave2>"
-        password: "<Password_username_Slave2>"
-        settings:
-          batch_size: 1500
-          update_delay: 0.1
-        list_sync: ["TestLists"]
-EOF
+# ===============================================
+# PART3 - копирование конфигурации по директориям
+# ===============================================
+echo "♻️ Копирование шаблонных конфигураций (configs/example-configs/*) в рабочие директории (configs/, security/)..."
 
-## Создание security/notify.yaml
-echo "⚙️ Создание security/notify.yaml - с шаблонным заполнением"
-cat > security/notify.yaml <<EOF
-# ==========================
-# Параметры Telegram и Email
-# ==========================
+shopt -s nullglob
 
-# Заменить на свои параметры
-telegram:   # раздел настроек Telegram
-  bot_token: "API:token"
-  chat_id: "<chat_id>"
-email:      # раздел настроек Email
-  smtp_server: "smtp.yandex.ru"
-  smtp_port: 465
-  login: "example@yandex.ru"
-  password: "exampleAPP-PASS"  # Рекомендуется использовать пароль приложений
-  from_addr: "example@yandex.ru"
-  to_addr: "example@yandex.ru"
-  # --- Monitoring Push (heartbeat) ---
-push_monitor:
-  enabled: 'true'              # 'true' / 'false'
-  mode: 'query'                 # 'query' (Uptime Kuma-подобные) | 'path' (Healthchecks-подобные)
-  timeout: 10                   # сек на HTTP-запрос
-  # --- mode: query ---
-  # Пример для Uptime Kuma:
-  push_url: 'https://monitoring.example.com/api/push/<your_Token>'    # <-- БЕЗ ?status=...&msg=...
-  success_status: 'up'
-  failure_status: 'down'
-  msg: 'arma_is_alive'
-  # --- mode: path ---
-  # Пример для Healthchecks.io:
-  #   success_url: 'https://hc-ping.com/<uuid>'
-  #   failure_url: 'https://hc-ping.com/<uuid>/fail'
+copy_example() {
+    local src="$1" dst="$2"
+    if [ -e "$dst" ]; then
+        echo "⏭  $dst уже существует, пропуск создания"
+    else
+        cp -v "$src" "$dst"
+    fi
+}
 
-EOF
+for f in configs/example-configs/modules/*.yaml.example; do
+    copy_example "$f" "configs/modules/$(basename "$f" .example)"
+done
 
-# PART3 - генерирует run.sh - для общего запуска системы
-echo "⚙️ Создание run.sh"
-cat > run.sh <<EOF
-#!/bin/bash
+for f in configs/example-configs/config.yaml.example; do
+    copy_example "$f" "configs/$(basename "$f" .example)"
+done
 
-# Перемещение в директорию проекта
-real=\$(realpath "\$(dirname "\$0")")
-cd \$real
+for f in configs/example-configs/security/*.yaml.example; do
+    copy_example "$f" "security/$(basename "$f" .example)"
+done
 
-# Проверка актуальности зависимостей
-"$venv_name/bin/pip" install -q -r requirements.txt
+echo "✅ Конфигурация скопирована"
 
-# Запуск оркестратора ARMA
-"$venv_name/bin/python" scripts/main_start.py
-EOF
+# =================================================================
+# PART4 - копирование общего скрипта-стартера для запуска конвейера
+# =================================================================
+echo "⚙️ Копирование run.sh ..."
 
-chmod +x run.sh  # Назначает права исполнения скрипту
+for f in configs/example-configs/run.sh.example; do
+    copy_example "$f" "./$(basename "$f" .example)"
+done
 
+if [ -f run.sh ]; then
+    echo "⚙️ Назначение прав исполнения скрипту run.sh ..."
+    chmod +x run.sh
+else
+    echo "⚠️ run.sh не найден, пропуск chmod"
+fi
+
+# ===========================
+# PART5 - итоговая информация
+# ===========================
+echo ""
 echo "✅ Всё готово"
-
-echo "Для активации виртуального окружения ввести команду из директории проекта: source $venv_name/bin/activate"
+echo "ℹ️  Замените шаблонную конфигурацию требуемыми данными (configs/config.yaml, configs/modules/*, security/)"
+echo "📕 Более подробно Wiki проекта: https://github.com/FatNik329/MikroTik-ARMA/wiki"
+echo "ℹ️ Для активации виртуального окружения ввести команду из директории проекта: source env/bin/activate"
+echo "ℹ️ Запускать скрипты необходимо из корневой директории проекта (пример): python scripts/<name_group>/example.py"
+echo ""
+echo "🗑  Если проект неактуален, для удаления (Python при этом останется):"
+echo "   1. Деактивировать виртуальное окружение, если оно активно: deactivate"
+echo "   2. Удалить директорию проекта целиком: rm -rf /path/to/MikroTik-ARMA"
+echo "   ℹ️  Пакеты, установленные в виртуальное окружение (env/), находятся внутри директории"
+echo "      проекта и удалятся вместе с ней. Системный Python и его пакеты не затрагиваются."
