@@ -1,6 +1,21 @@
+#!/usr/bin/env python3
+"""
+Краткое описание работы скрипта:
+- Подключается к MikroTik через RouterOS API (с поддержкой SSL)
+- Проверяет существование указанных адрес-листов
+- Удаляет устаревшие статические записи (старше MAX_AGE)
+- Выгружает записи из адрес-листов с фильтрацией по типу (домены/IP)
+
+Конфигурация вынесена в YAML и загружается через core/maintenance/config_manager:
+    configs/modules/get_asn_prefixes.yaml — параметры скрипта (высший приоритет)
+    configs/config.yaml                    — глобальный конфиг (низший приоритет)
+"""
+
+
 import logging
 import os
 import ssl
+import sys
 import ipaddress
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -8,33 +23,57 @@ from routeros_api import RouterOsApiPool
 from routeros_api.exceptions import RouterOsApiConnectionError, RouterOsApiCommunicationError
 from typing import List, Dict, Optional, Union
 
-# ===== Конфигурация скрипта =====
-MIKROTIK_HOST = '<IP_host>'
-MIKROTIK_USER = '<User_connect>'
-MIKROTIK_PASS = '<Password_user>'
-API_PORT = 8728                  # API port (8728)
-API_SSL_PORT = 8729              # API-SSL port (8729)
-SSL = True                       # Use SSL (True/False)
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
 
-ADDRESS_LISTS = ['list-IPServices']     # Список адрес-листов для экспорта. Можно перечислить несколько, через ",".
-EXPORT_TYPE = 'all'                     # Тип выгружаемых данных 'static' - статичные, 'dynamic' - динамичные, или 'all' - все .
-OUTPUT_DIR = 'raw-data/list-IPServices' # Директория для выходных данных
-MAX_AGE = '1000d 00:00:00'              # Максимальный возраст записей (формат "dd hh:mm:ss") - старше удаляются
-'''
-Пояснение к MAX_AGE - макс. значение на MikroTik в разделе Address Lists для параметра Creation-Time = 248d 00:00:00 (RouterOS 6,7) .
-Если выставить значение > 248d 00:00:00, скрипт не будет находить старые записи, соответственно, удаления старых записей не будет происходить.
-Может пригодиться, если записи не нужно удалять из листа.
-'''
-# Фильтрация при выгрузке (True - игнорировать, False - не игнорировать)
-IGNORE_DOMAIN = True    # Игнорировать доменные имена
-IGNORE_IPS = False      # Игнорировать IP-адреса и префиксы
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
+
+
+# ===== Конфигурация скрипта (значения по умолчанию) =====
+# Перекрываются содержимым configs/config.yaml и
+# configs/modules/getting_saving_addressLists.yaml (модульный — высший приоритет).
+DEFAULT_CONFIG = {
+    'default_username': '<User_connect>',
+    'default_password': '<Password_user>',
+    'use_ssl': True,
+    'port_api': 8728,
+    'port_api_ssl': 8729,
+    'special_credentials': {},
+    'devices': [],
+    'address_lists': ['list-IPServices'],
+    'output_dir': 'raw-data/list-IPServices',
+    'export_type': 'all',
+    'max_age': '1000d 00:00:00',
+    'filters': {
+        'ignore_domain': True,
+        'ignore_ips': False,
+    },
+}
 
 # ===========
 # ЛОГИРОВАНИЕ
 # ===========
 # Автоматическое определение имени лог файла
-# Получаем имя текущего скрипта без расширения .py
-script_name = Path(__file__).stem  # Например: "getting_saving_addressLists-ExampleDevices"
+script_name = Path(__file__).stem  # Например: "getting_saving_addressLists"
 log_filename = f"{script_name}.log"
 
 # Создание директории в logs (автоматическое имя из названия скрипта)
@@ -55,16 +94,81 @@ logging.basicConfig(
 # ==========
 # ФУНКЦИОНАЛ
 # ==========
+def _deep_merge(base: Dict, override: Dict) -> Dict:
+    """
+    Рекурсивно сливает override поверх base.
+
+    - dict + dict  -> рекурсивный merge
+    - всё остальное (включая list) -> override заменяет base целиком
+
+    Возвращает новый dict, не мутирует аргументы.
+    """
+    result = dict(base)
+    for key, value in override.items():
+        if (
+            key in result
+            and isinstance(result[key], dict)
+            and isinstance(value, dict)
+        ):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def resolve_device_credentials(ip: str, config: Dict) -> tuple:
+    """
+    Возвращает (username, password, use_ssl, port) для устройства.
+
+    Приоритет:
+        special_credentials[ip] > глобальные значения из config.
+    Порт: если задан в special_credentials — берётся он;
+          иначе port_api_ssl при use_ssl=True, иначе port_api.
+    """
+    special = config.get('special_credentials', {}).get(ip, {}) or {}
+
+    username = special.get('username', config['default_username'])
+    password = special.get('password', config['default_password'])
+    use_ssl = special.get('use_ssl', config['use_ssl'])
+
+    if 'port' in special:
+        port = special['port']
+    else:
+        port = config['port_api_ssl'] if use_ssl else config['port_api']
+
+    return username, password, use_ssl, port
+
+def resolve_list_output_dir(list_entry, default_output_dir: str) -> tuple:
+    """
+    Возвращает (list_name, output_dir) для элемента address_lists.
+
+    Поддерживает два формата элемента:
+        "list-IPServices"                                  -> (name, default_output_dir)
+        {"name": "ExampleList", "output_dir": "custom"}    -> (name, "custom")
+    """
+    if isinstance(list_entry, str):
+        return list_entry, default_output_dir
+
+    if isinstance(list_entry, dict):
+        name = list_entry.get('name')
+        if not name:
+            logging.error(f"Элемент address_lists без 'name' пропущен: {list_entry}")
+            return None, None
+        output_dir = list_entry.get('output_dir', default_output_dir)
+        return name, output_dir
+
+    logging.error(f"Недопустимый формат элемента address_lists пропущен: {list_entry}")
+    return None, None
+
 def is_ip_address(address: str) -> bool:
     """
     Проверяет, является ли строка IP-адресом или префиксом (IPv4/IPv6).
     Возвращает True для IP, False для доменных имен.
     """
     try:
-        # Очищаем строку от пробелов
+        # Очистка строки от пробелов
         address = address.strip()
 
-        # Если строка пустая
         if not address:
             return False
 
@@ -72,10 +176,10 @@ def is_ip_address(address: str) -> bool:
         parts = address.split('/')
         base_address = parts[0]
 
-        # Проверяет, является ли основная часть IP-адресом
+        # Проверка на IP-адрес
         ipaddress.ip_address(base_address)
 
-        # Проверяет на корректность CIDR
+        # Проверка на корректность CIDR
         if len(parts) == 2:
             try:
                 mask = int(parts[1])
@@ -96,25 +200,28 @@ def is_ip_address(address: str) -> bool:
     except Exception:
         return False
 
+
 def parse_mikrotik_time(time_str: str) -> datetime:
     """Конвертирует время MikroTik (например 'aug/18/2025 06:42:22') в datetime."""
     return datetime.strptime(time_str, '%b/%d/%Y %H:%M:%S')
 
+
 def is_entry_expired(creation_time_str: str, max_age: str) -> bool:
     """Проверяет, истек ли срок жизни записи."""
     try:
-        # Парсим максимальный возраст
+        # Парсинг максимального возраста
         days, time = max_age.split(' ')
         h, m, s = map(int, time.split(':'))
         max_delta = timedelta(days=int(days[:-1]), hours=h, minutes=m, seconds=s)
 
-        # Парсим время создания записи
+        # Парсинг время создания записи
         create_time = parse_mikrotik_time(creation_time_str)
 
         return datetime.now() - create_time > max_delta
     except Exception as e:
         logging.error(f"Ошибка проверки срока записи: {e}")
         return False
+
 
 def cleanup_old_entries(api, list_name: str, max_age: str):
     """Удаляет устаревшие статические записи из адрес-листа."""
@@ -134,6 +241,7 @@ def cleanup_old_entries(api, list_name: str, max_age: str):
     except Exception as e:
         logging.error(f"Ошибка очистки листа '{list_name}': {e}")
         return 0
+
 
 def create_ssl_context() -> ssl.SSLContext:
     """Создает SSL контекст с отключенной проверкой сертификата."""
@@ -189,7 +297,14 @@ def check_address_list_exists(api, list_name: str) -> bool:
         logging.error(f"Ошибка при проверке существования адрес-листа: {e}")
         return False
 
-def get_address_list_entries(api, list_name: str, entry_type: str = 'all') -> Optional[List[str]]:
+
+def get_address_list_entries(
+    api,
+    list_name: str,
+    entry_type: str = 'all',
+    ignore_domain: bool = True,
+    ignore_ips: bool = False,
+) -> Optional[List[str]]:
     """Получает записи из адрес-листа MikroTik с фильтрацией по типу адреса."""
     try:
         ipv4_resource = api.get_resource('/ip/firewall/address-list')
@@ -218,12 +333,12 @@ def get_address_list_entries(api, list_name: str, entry_type: str = 'all') -> Op
                 # Применяет фильтры
                 should_skip = False
 
-                if IGNORE_DOMAIN and not is_ip:
+                if ignore_domain and not is_ip:
                     should_skip = True
                     skipped_domains += 1
                     logging.debug(f"Пропущен домен: {address}")
 
-                elif IGNORE_IPS and is_ip:
+                elif ignore_ips and is_ip:
                     should_skip = True
                     skipped_ips += 1
                     logging.debug(f"Пропущен IP: {address}")
@@ -231,13 +346,12 @@ def get_address_list_entries(api, list_name: str, entry_type: str = 'all') -> Op
                 if not should_skip:
                     entries.append(address)
 
-        if IGNORE_DOMAIN or IGNORE_IPS:
-            total_filtered = skipped_domains + skipped_ips
+        if ignore_domain or ignore_ips:
             filter_info = []
 
-            if IGNORE_DOMAIN and skipped_domains > 0:
+            if ignore_domain and skipped_domains > 0:
                 filter_info.append(f"домены: {skipped_domains}")
-            if IGNORE_IPS and skipped_ips > 0:
+            if ignore_ips and skipped_ips > 0:
                 filter_info.append(f"IP: {skipped_ips}")
 
             if filter_info:
@@ -250,18 +364,24 @@ def get_address_list_entries(api, list_name: str, entry_type: str = 'all') -> Op
         logging.error(f"Ошибка при получении адрес-листа '{list_name}': {e}")
         return None
 
-def save_to_file(addresses: Union[List[str], None], list_name: str, output_dir: str) -> bool:
-    """Сохраняет адреса в текстовый файл, перезаписывая предыдущие данные."""
+
+def save_to_file(addresses: Union[List[str], None], list_name: str, output_dir: str, device_ip: str) -> bool:
+    """
+    Сохраняет адреса в текстовый файл, перезаписывая предыдущие данные.
+    Имя файла: <list_name>_<device_ip>.txt
+    """
     try:
-        # Создаем директорию, если отсутствует
+        # Создание директории
         os.makedirs(output_dir, exist_ok=True)
 
         if not output_dir.endswith('/') and not output_dir.endswith('\\'):
             output_dir += '/'
 
-        filename = f"{output_dir}{list_name}.txt"
+        # Санитайзим IP имени файла
+        safe_ip = device_ip.replace(':', '_')
+        filename = f"{output_dir}{list_name}_{safe_ip}.txt"
 
-        # Перезаписываем файл
+        # Перезапись файла
         with open(filename, 'w') as f:
             if addresses:
                 for address in addresses:
@@ -278,59 +398,92 @@ def save_to_file(addresses: Union[List[str], None], list_name: str, output_dir: 
         logging.error(f"Неожиданная ошибка при сохранении файла: {e}")
         return False
 
+
 def main():
     """Основная функция процесса экспорта и очистки."""
     logging.info("\n=== Запуск %s - выгрузка адрес-листов MikroTik ===", script_name)
 
-    # Добавляет информацию о фильтрах
-    if IGNORE_DOMAIN or IGNORE_IPS:
+    # Загрузка конфигурации: дефолты <- configs/config.yaml <- configs/modules/<script>.yaml
+    config = _deep_merge(DEFAULT_CONFIG, get_config(script_name))
+
+    # Минимальная валидация
+    if not config.get('devices'):
+        logging.error("Список 'devices' пуст или отсутствует в конфигурации. Завершение работы.")
+        return
+
+    if config.get('export_type') not in ('static', 'dynamic', 'all'):
+        logging.warning(
+            f"Недопустимое значение export_type='{config.get('export_type')}'. "
+            f"Используется 'all'."
+        )
+        config['export_type'] = 'all'
+
+    # Информация о фильтрах
+    filters = config.get('filters', {})
+    ignore_domain = filters.get('ignore_domain', True)
+    ignore_ips = filters.get('ignore_ips', False)
+    if ignore_domain or ignore_ips:
         filter_info = []
-        if IGNORE_DOMAIN:
+        if ignore_domain:
             filter_info.append("домены")
-        if IGNORE_IPS:
+        if ignore_ips:
             filter_info.append("IP-адреса")
-        logging.info(f"Фильтрация: игнорируем {', '.join(filter_info)}")
+        logging.info(f"Фильтрация: игнорирует {', '.join(filter_info)}")
 
-    # Подключаемся к MikroTik
-    port = API_SSL_PORT if SSL else API_PORT
-    pool = None
+    # Обход устройств
+    for device_ip in config['devices']:
+        logging.info(f"\n--- Устройство: {device_ip} ---")
 
-    try:
-        pool = connect_to_mikrotik(MIKROTIK_HOST, MIKROTIK_USER, MIKROTIK_PASS, port, SSL)
+        username, password, use_ssl, port = resolve_device_credentials(device_ip, config)
+        logging.info(f"Подключение к {device_ip}: порт {port}, SSL={use_ssl}")
 
-        if not pool:
-            logging.error("Не удалось подключиться к MikroTik. Завершение работы.")
-            return
+        pool = None
+        try:
+            pool = connect_to_mikrotik(device_ip, username, password, port, use_ssl)
 
-        api = pool.get_api()
-
-        # Обрабатываем каждый адрес-лист
-        for list_name in ADDRESS_LISTS:
-            # Проверяет существование адрес-листа
-            if not check_address_list_exists(api, list_name):
-                logging.warning(f"Адрес-лист '{list_name}' не существует на устройстве")
-                save_to_file(None, list_name, OUTPUT_DIR)
+            if not pool:
+                logging.error(f"Не удалось подключиться к {device_ip}. Пропуск устройства.")
                 continue
 
-            # Очищаем устаревшие записи (только статические)
-            cleanup_old_entries(api, list_name, MAX_AGE)
+            api = pool.get_api()
 
-            # Получаем актуальные адреса из листа
-            addresses = get_address_list_entries(api, list_name, EXPORT_TYPE)
+            # Обработка конкретного адрес-листа
+            for list_entry in config['address_lists']:
+                list_name, list_output_dir = resolve_list_output_dir(
+                    list_entry, config['output_dir']
+                )
+                if not list_name:
+                    continue
 
-            # Сохраняет в файл
-            if not save_to_file(addresses, list_name, OUTPUT_DIR):
-                logging.error(f"Не удалось сохранить адрес-лист '{list_name}'")
+                # Очистка устаревших записей (только статические)
+                if not check_address_list_exists(api, list_name):
+                    logging.warning(f"Адрес-лист '{list_name}' не существует на устройстве {device_ip}")
+                    continue
 
-    finally:
-        if pool:
-            try:
-                pool.disconnect()
-                logging.info("Успешное отключение от MikroTik")
-            except Exception as e:
-                logging.error(f"Ошибка при отключении: {e}", exc_info=True)
+                cleanup_old_entries(api, list_name, config['max_age'])
 
-        logging.info("=== Выгрузка листов завершена ===")
+                # Получение актуальных адресов из листа
+                addresses = get_address_list_entries(
+                    api,
+                    list_name,
+                    config['export_type'],
+                    ignore_domain,
+                    ignore_ips,
+                )
+
+                if not save_to_file(addresses, list_name, list_output_dir, device_ip):
+                    logging.error(f"Не удалось сохранить адрес-лист '{list_name}' для {device_ip}")
+
+        finally:
+            if pool:
+                try:
+                    pool.disconnect()
+                    logging.info(f"Успешное отключение от {device_ip}")
+                except Exception as e:
+                    logging.error(f"Ошибка при отключении от {device_ip}: {e}", exc_info=True)
+
+    logging.info("\n=== Выгрузка листов завершена ===")
+
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,49 @@
+# Учётные данные по умолчанию
+default_username: MyUsername
+default_password: MyPasswordUser
+
+# Настройки подключения
+use_ssl: true         # глобальный дефолт; переопределяется в special_credentials
+port_api: 8728        # порт API (use_ssl=false)
+port_api_ssl: 8729    # порт API-SSL (use_ssl=true)
+
+# Индивидуальные учётные данные для конкретных устройств
+# Формат dict. Поля кроме username/password опциональны:
+#   use_ssl - переопределяет глобальный use_ssl
+#   port    - переопределяет port_api/port_api_ssl
+special_credentials:
+  "192.168.2.2":
+    username: <username>
+    password: <password>
+    use_ssl: true
+    port: 8730
+
+# Список устройств
+devices:
+  - 192.168.1.1
+  - 192.168.2.2
+  - ...
+
+# Имя выгружаемых AddressLists
+address_lists:
+# Простая запись - общий output_dir
+  - "ExampleList1"
+# Запись с индивидуальной директорией сохранения
+#  - name: "ExampleList2"
+#    output_dir: "raw-data/ExampleList2"
+
+# Тип выгружаемых данных 'static' - статичные, 'dynamic' - динамичные, или 'all' - все .
+export_type: "all"
+
+# Директория по умолчанию для выходных данных (переопределяется индивидуально в address_lists)
+output_dir: "raw-data/ExampleList1/"
+
+# Максимальный возраст записей (формат "dd hh:mm:ss") - старше удаляются
+# Максимальное значение на MikroTik в разделе Address Lists для параметра Creation-Time = 248d 00:00:00 (RouterOS 6,7) .
+# Если выставить значение > 248d 00:00:00, скрипт не будет находить старые записи, соответственно, удаления старых записей не будет происходить.
+max_age: "1000d 00:00:00"
+
+# Фильтрация при выгрузке (True - игнорировать, False - не игнорировать)
+filters:
+  ignore_domain: true # Игнорировать доменные имена
+  ignore_ips: false   # Игнорировать IP-адреса и префиксы
