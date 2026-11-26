@@ -77,7 +77,7 @@ script_name = Path(__file__).stem  # Например: "getting_saving_addressLi
 log_filename = f"{script_name}.log"
 
 # Создание директории в logs (автоматическое имя из названия скрипта)
-log_path = Path(f'logs/helper/getting_saving_addressLists/{log_filename}')
+log_path = Path(f'logs/additional/getting_saving_addressLists/{log_filename}')
 log_path.parent.mkdir(parents=True, exist_ok=True)
 
 # Настройка логирования (имеется DEBUG)
