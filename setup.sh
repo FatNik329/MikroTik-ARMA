@@ -74,6 +74,9 @@ echo "📁 Создание структуры директорий проект
 
 dirs=(
     configs/modules
+    configs/modules/base
+    configs/modules/additional
+    configs/modules/daemon
     security
     cache
     cache/bgp_announce_routes
@@ -87,6 +90,7 @@ dirs=(
     configs/AddressLists
     logs/base
     logs/additional
+    logs/daemon
     logs/helper
 )
 mkdir -p -v "${dirs[@]}"
@@ -108,14 +112,27 @@ copy_example() {
     fi
 }
 
-for f in configs/example-configs/modules/*.yaml.example; do
-    copy_example "$f" "configs/modules/$(basename "$f" .example)"
+# Base (modules)
+for f in configs/example-configs/modules/base/*.yaml.example; do
+    copy_example "$f" "configs/modules/base/$(basename "$f" .example)"
 done
 
+# Additional (modules)
+for f in configs/example-configs/modules/additional/*.yaml.example; do
+    copy_example "$f" "configs/modules/additional/$(basename "$f" .example)"
+done
+
+# Daemon (modules)
+for f in configs/example-configs/modules/daemon/*.yaml.example; do
+    copy_example "$f" "configs/modules/daemon/$(basename "$f" .example)"
+done
+
+# Main config
 for f in configs/example-configs/config.yaml.example; do
     copy_example "$f" "configs/$(basename "$f" .example)"
 done
 
+# Security config
 for f in configs/example-configs/security/*.yaml.example; do
     copy_example "$f" "security/$(basename "$f" .example)"
 done
