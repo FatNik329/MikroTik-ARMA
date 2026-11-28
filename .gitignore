@@ -8,9 +8,11 @@ logs/
 env/
 security/
 backups/
+images/
 
 # Ignore Files
 configs/config.yaml
 configs/address_lists.yaml
 run.sh
 *.yaml
+tree.txt
