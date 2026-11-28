@@ -1,0 +1,72 @@
+# ============================================================================
+# Конфигурация модуля: bgp_announce_routes
+# Скрипт динамического анонсирования BGP-маршрутов для ExaBGP.
+#
+# Формат: плоский (весь файл = конфигурация скрипта)
+#
+# Любой из ключей ниже опционален: отсутствующие значения берутся из
+# DEFAULT_CONFIG в коде скрипта.
+# path_list_announce при наличии в YAML ЗАМЕНЯЕТСЯ ЦЕЛИКОМ
+#          (не мержится с дефолтным).
+# ============================================================================
+
+# Логирование
+logging:
+  log_level: INFO            # DEBUG | INFO | WARNING | ERROR | CRITICAL
+
+# Директория хранения логов (абсолютный путь)
+logs_dir: /path/to/MikroTik-ARMA/logs/daemon/bgp_announce_routes
+
+# Директория хранения кэш-файла JSON (абсолютный путь)
+cache_dir: /path/to/MikroTik-ARMA/cache/bgp_announce_routes
+
+# Мониторинг
+monitoring:
+  listen_port: 55144          # TCP порт для health check (0 = отключить)
+  health_check_interval: 30   # Интервал проверки ExaBGP (секунды)
+  exabgp_response_timeout: 5  # Таймаут ожидания ответа от ExaBGP
+
+# Маршрутные листы
+# Полная замена дефолтного набора. Каждый ключ - отдельный лист маршрутизации.
+path_list_announce:
+  ExampleList1: /path/to/MikroTik-ARMA/raw-data/ExampleList1/RouteList
+  ExampleList2: /path/to/MikroTik-ARMA/raw-data/ExampleList2/RouteList
+
+# Параметры обновления
+update_interval: 300          # Секунды (3600 = 1 час)
+recursive_search: true        # Рекурсивный поиск TXT в поддиректориях
+remove_duplicates: false      # Удаление дубликатов в пределах конкретного листа
+
+# BGP-атрибуты
+# Переопределения атрибутов для конкретных групп (опционально)
+group_attributes:
+  # ExampleList1:
+  #   communities:
+  #     - 64512:100
+  #   as_path:
+  #     - 65001 65002
+  #   local_preference: 200
+  ExampleList2:
+    communities:
+      - 64512:200
+
+# Общие BGP-атрибуты (по умолчанию)
+next_hop: self                # 'self' или конкретный IP
+communities: none             # 'none' или список, напр. [65001:100]
+as_path: []                   # Пустой список по умолчанию
+local_preference: null        # null = не установлено
+med: null                     # null = не установлено
+origin: igp                   # igp | egp | incomplete
+
+# Взаимодействие с ExaBGP
+# ИЗМЕНЯТЬ С ОСТОРОЖНОСТЬЮ - подобраны оптимальные параметры
+rate_limiting:
+  routes_per_second: 100
+  batch_size: 50
+  delay_between_batches: 0.5
+  delay_between_routes: 0.01
+  max_delay_between_routes: 0.1
+
+announce_mode: bulk           # bulk | individual
+bulk_size: 100                # Максимум маршрутов в одной bulk-команде
+use_bulk_for_withdrawals: true

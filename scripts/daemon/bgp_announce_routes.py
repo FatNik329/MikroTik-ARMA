@@ -18,17 +18,33 @@ import threading
 import socket
 from http.server import HTTPServer
 
-# Добавляет путь к корневой директории проекта
-current_file = Path(__file__).resolve()
-project_root = current_file.parent.parent.parent
-sys.path.insert(0, str(project_root))
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
 
-# Модуль мониторинга core/maintenance/monitoring.py
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+from core.maintenance.config_manager import get_config
 from core.maintenance.monitoring import MonitoringCore, BaseHealthCheckHandler
 
-# ============
-# КОНФИГУРАЦИЯ
-# ============
+# ===================
+# КОНФИГУРАЦИЯ (legacy - загружается из YAML)
+# ===================
 DEFAULT_CONFIG = {
 # ОБЩИЕ ПАРАМЕТРЫ ХРАНЕНИЯ И ОБРАБОТКИ ДАННЫХ
     # Настройки логирования
@@ -51,7 +67,7 @@ DEFAULT_CONFIG = {
         'Example-list-1': '/path/to/MikroTik-ARMA/raw-data/Example-list-1/TXT',
         'Example-list-2': '/path/to/MikroTik-ARMA/raw-data/Example-list-2/TXT',
         'Example-list-3': '/path/to/MikroTik-ARMA/raw-data/Example-list-3/TXT',
-		#'...'
+                #'...'
    },
 
     # Директория хранения кэш файла JSON (указать абсолютный путь)
@@ -109,30 +125,78 @@ DEFAULT_CONFIG = {
     'use_bulk_for_withdrawals': True,  # Использовать bulk для отзыва
 }
 
-#============
-# ЛОГИРОВАНИЕ
-#============
-# Автоматическое определение имени лог файла и кэш файла
+# ============
+# ЛОГИРОВАНИЕ (этап 1: базовое, до чтения конфига)
+# ============
 script_name = Path(__file__).stem
 log_filename = f"{script_name}.log"
 cache_filename = f"{script_name}_cache.json"
 
-# Создание директории для логов
-log_path = Path(DEFAULT_CONFIG['logs_dir']) / log_filename
+# Временное логирование в stderr, чтобы не потерять сообщения config_manager
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+    handlers=[logging.StreamHandler(sys.stderr)],
+)
+logger = logging.getLogger(__name__)
+
+# ============
+# ЗАГРУЗКА КОНФИГУРАЦИИ
+# ============
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Рекурсивный merge override поверх base (dict+dict; остальное — замена)."""
+    result = dict(base)
+    for key, value in override.items():
+        if (key in result and isinstance(result[key], dict)
+                and isinstance(value, dict)):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def _load_config() -> dict:
+    """
+    Читает модульный/глобальный YAML через config_manager и сливает с DEFAULT_CONFIG.
+    path_list_announce заменяется целиком (не мержится).
+    """
+    user_config = get_config(
+        script_name,
+        config_path=str(_PROJECT_ROOT / 'configs/config.yaml'),
+        modules_dir=str(_PROJECT_ROOT / 'configs/modules'),
+    )
+
+    # path_list_announce — полная замена, если задан в YAML
+    replace_paths = 'path_list_announce' in user_config
+    merged = _deep_merge(DEFAULT_CONFIG, user_config)
+    if replace_paths:
+        merged['path_list_announce'] = dict(user_config['path_list_announce'])
+
+    return merged
+
+
+CONFIG = _load_config()
+
+# ============
+# ЛОГИРОВАНИЕ (этап 2: переконфигурация по итоговому CONFIG)
+# ============
+log_path = Path(CONFIG['logs_dir']) / log_filename
 log_path.parent.mkdir(parents=True, exist_ok=True)
 
-# Создание директории для кэша
-cache_path = Path(DEFAULT_CONFIG['cache_dir']) / cache_filename
+cache_path = Path(CONFIG['cache_dir']) / cache_filename
 cache_path.parent.mkdir(parents=True, exist_ok=True)
 
-# Настройка логирования
+# Переконфигурирует root logger: файл + stderr
 logging.basicConfig(
-    level=getattr(logging, DEFAULT_CONFIG['logging']['log_level']),
+    level=getattr(logging, CONFIG['logging']['log_level']),
     format='%(asctime)s - %(levelname)s - %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
     handlers=[
         logging.FileHandler(log_path, encoding='utf-8'),
-    ]
+        logging.StreamHandler(sys.stderr),
+    ],
+    force=True,
 )
 
 logger = logging.getLogger(__name__)
@@ -284,13 +348,13 @@ def main():
     global running, script_state, monitoring_core
 
     # Инициализирует состояние скрипта
-    script_state = ScriptState(DEFAULT_CONFIG)
+    script_state = ScriptState(CONFIG)
 
     script_state.statistics['exabgp_alive'] = False
     script_state.statistics['last_exabgp_check'] = None
 
     # Инициализирует мониторинг
-    monitoring_core = MonitoringCore(script_name, DEFAULT_CONFIG)
+    monitoring_core = MonitoringCore(script_name, CONFIG)
 
     health_server_thread = start_health_check_server(script_state, monitoring_core)
 
@@ -300,19 +364,19 @@ def main():
 
     # Логирование конфигурации
     console_logger.info(f"Используемая конфигурация:"
-              f" рекурсивный поиск = {DEFAULT_CONFIG['recursive_search']}, "
-              f"удаление дубликатов = {DEFAULT_CONFIG['remove_duplicates']}")
-    console_logger.info(f"Интервал обновления: {DEFAULT_CONFIG['update_interval']} секунд")
+              f" рекурсивный поиск = {CONFIG['recursive_search']}, "
+              f"удаление дубликатов = {CONFIG['remove_duplicates']}")
+    console_logger.info(f"Интервал обновления: {CONFIG['update_interval']} секунд")
 
     # Проверяет доступность порта мониторинга
-    monitor_port = DEFAULT_CONFIG['monitoring']['listen_port']
+    monitor_port = CONFIG['monitoring']['listen_port']
     if monitor_port > 0:
         console_logger.info(f"Мониторинг доступен на порту {monitor_port}")
         console_logger.info(f"Health check endpoint: http://localhost:{monitor_port}/health")
 
-    logger.info(f"Параметры запуска: recursive_search={DEFAULT_CONFIG['recursive_search']}, "
-                f"remove_duplicates={DEFAULT_CONFIG['remove_duplicates']}, "
-                f"update_interval={DEFAULT_CONFIG['update_interval']}")
+    logger.info(f"Параметры запуска: recursive_search={CONFIG['recursive_search']}, "
+                f"remove_duplicates={CONFIG['remove_duplicates']}, "
+                f"update_interval={CONFIG['update_interval']}")
 
     time.sleep(3)
     console_logger.info("ExaBGP готов к запуску")
@@ -353,7 +417,7 @@ def main():
     # Инициализирует время последней проверки
     last_check_time = time.time()
     last_health_check = time.time()
-    health_check_interval = DEFAULT_CONFIG['monitoring']['health_check_interval']
+    health_check_interval = CONFIG['monitoring']['health_check_interval']
 
     console_logger.info("Переход в режим мониторинга изменений...")
     logger.info("Скрипт перешёл в режим мониторинга изменений")
@@ -595,7 +659,7 @@ def announce_routes_individual(group_name: str, routes: list):
         return
 
     # Выбирает режим анонса
-    announce_mode = DEFAULT_CONFIG.get('announce_mode', 'bulk')
+    announce_mode = CONFIG.get('announce_mode', 'bulk')
 
     if announce_mode == 'bulk' and len(routes) > 5:  # Для 5+ маршрутов использует bulk
         announce_routes_bulk(group_name, routes)
@@ -753,7 +817,7 @@ def announce_routes_bulk(group_name: str, routes: list):
     attributes_str = ' '.join(attributes_parts)
 
     # Разбивает маршруты на пачки
-    bulk_size = DEFAULT_CONFIG.get('bulk_size', 100)
+    bulk_size = CONFIG.get('bulk_size', 100)
     total_sent = 0
     batch_count = 0
 
@@ -813,7 +877,7 @@ def withdraw_routes_individual(group_name: str, routes: list, force=False):
         return
 
     # Выбирает режим отзыва
-    use_bulk = DEFAULT_CONFIG.get('use_bulk_for_withdrawals', True)
+    use_bulk = CONFIG.get('use_bulk_for_withdrawals', True)
 
     if use_bulk and len(routes) > 5:  # Для 5+ маршрутов использует bulk
         withdraw_routes_bulk(group_name, routes, force)
@@ -902,7 +966,7 @@ def withdraw_routes_bulk(group_name: str, routes: list, force=False):
     attributes_str = ' '.join(attributes_parts) if attributes_parts else ''
 
     # Разбивает маршруты на пачки
-    bulk_size = DEFAULT_CONFIG.get('bulk_size', 100)
+    bulk_size = CONFIG.get('bulk_size', 100)
     total_sent = 0
     batch_count = 0
 
@@ -971,7 +1035,7 @@ def flush_all_routes(group_name: str):
 def get_all_current_routes() -> dict:
     """Читает текущие маршруты из всех групп для использования в памяти"""
     current_routes = {}
-    for group_name, directory in DEFAULT_CONFIG['path_list_announce'].items():
+    for group_name, directory in CONFIG['path_list_announce'].items():
         current_routes[group_name] = read_routes_from_directory(directory, group_name)
         logger.debug(f"Группа '{group_name}': загружено {len(current_routes[group_name])} маршрутов")
     return current_routes
@@ -991,7 +1055,7 @@ def initial_announcement():
     directories_state = {}
     total_routes = 0
 
-    for group_name, directory in DEFAULT_CONFIG['path_list_announce'].items():
+    for group_name, directory in CONFIG['path_list_announce'].items():
         console_logger.info(f"Обработка группы: {group_name}")
 
         # Чтение маршрутов
@@ -1074,7 +1138,7 @@ def calculate_directory_state(directory_path: str) -> dict:
         return state
 
     # Поиск файлов рекурсивно
-    if DEFAULT_CONFIG['recursive_search']:
+    if CONFIG['recursive_search']:
         txt_files = sorted(dir_path.rglob("*.txt"))
     else:
         txt_files = sorted(dir_path.glob("*.txt"))
@@ -1098,7 +1162,7 @@ def calculate_directory_state(directory_path: str) -> dict:
 
 def read_routes_from_directory(directory_path: str, group_name: str) -> list:
     """Читает все маршруты из TXT файлов в директории"""
-    remove_duplicates = DEFAULT_CONFIG.get('remove_duplicates', True)
+    remove_duplicates = CONFIG.get('remove_duplicates', True)
 
     if remove_duplicates:
         all_routes = set()
@@ -1112,7 +1176,7 @@ def read_routes_from_directory(directory_path: str, group_name: str) -> list:
         return []
 
     # Поиск файлов с учетом рекурсивности
-    if DEFAULT_CONFIG['recursive_search']:
+    if CONFIG['recursive_search']:
         txt_files = sorted(dir_path.rglob("*.txt"))
     else:
         txt_files = sorted(dir_path.glob("*.txt"))
@@ -1216,7 +1280,7 @@ def save_cache(directories_state: dict):
             'last_update': datetime.now().isoformat(),
             'script': script_name,
             'config_used': {
-                'recursive_search': DEFAULT_CONFIG['recursive_search']
+                'recursive_search': CONFIG['recursive_search']
             }
         },
         'directories': directories_state
@@ -1290,7 +1354,7 @@ def check_prefix_overlaps(routes_by_group=None):
         groups_routes = routes_by_group
     else:
         groups_routes = {}
-        for group_name, directory in DEFAULT_CONFIG['path_list_announce'].items():
+        for group_name, directory in CONFIG['path_list_announce'].items():
             groups_routes[group_name] = set(read_routes_from_directory(directory, group_name))
 
     if len(groups_routes) <= 1:
@@ -1398,7 +1462,7 @@ def periodic_update(last_check_time: float, previous_routes: dict) -> tuple:
     current_time = time.time()
 
     # Проверка интервала обновления
-    if current_time - last_check_time < DEFAULT_CONFIG['update_interval']:
+    if current_time - last_check_time < CONFIG['update_interval']:
         return (last_check_time, previous_routes)
 
     console_logger.info("-" * 81)
@@ -1422,7 +1486,7 @@ def periodic_update(last_check_time: float, previous_routes: dict) -> tuple:
     # ------------------------------
     console_logger.info("Этап 1: Проверка изменений в файлах...")
 
-    for group_name, directory in DEFAULT_CONFIG['path_list_announce'].items():
+    for group_name, directory in CONFIG['path_list_announce'].items():
         if not running:
             break
 
@@ -1474,7 +1538,7 @@ def periodic_update(last_check_time: float, previous_routes: dict) -> tuple:
             # Сравнивает маршруты
             to_announce, to_withdraw, routes_changed = update_routes_for_group(
                 group_name,
-                DEFAULT_CONFIG['path_list_announce'][group_name],
+                CONFIG['path_list_announce'][group_name],
                 current_routes[group_name],
                 previous_group_routes
             )
@@ -1518,7 +1582,7 @@ def periodic_update(last_check_time: float, previous_routes: dict) -> tuple:
         if script_state and 'last_check_time' in script_state.statistics:
             script_state.statistics['last_check_time'] = datetime.now().isoformat()
 
-    for group_name in DEFAULT_CONFIG['path_list_announce'].keys():
+    for group_name in CONFIG['path_list_announce'].keys():
         if group_name not in current_routes and group_name in previous_routes:
             current_routes[group_name] = previous_routes[group_name]
 
@@ -1533,11 +1597,11 @@ def update_health_statistics(operation_type, count=1, success=True, error=None):
 
 def get_group_attribute(group_name: str, attribute_name: str):
     """Получает атрибут для группы или использует значение по умолчанию"""
-    if (group_name in DEFAULT_CONFIG['group_attributes'] and
-        attribute_name in DEFAULT_CONFIG['group_attributes'][group_name]):
-        return DEFAULT_CONFIG['group_attributes'][group_name][attribute_name]
+    if (group_name in CONFIG['group_attributes'] and
+        attribute_name in CONFIG['group_attributes'][group_name]):
+        return CONFIG['group_attributes'][group_name][attribute_name]
 
-    return DEFAULT_CONFIG[attribute_name]
+    return CONFIG[attribute_name]
 
 # =================
 # Завершение работы
@@ -1563,7 +1627,7 @@ def graceful_shutdown():
         script_state.running = False
 
     # Читает маршруты из файлов
-    for group_name, directory in DEFAULT_CONFIG['path_list_announce'].items():
+    for group_name, directory in CONFIG['path_list_announce'].items():
         console_logger.info(f"Чтение маршрутов группы '{group_name}' для отзыва")
         routes = read_routes_from_directory(directory, group_name)
 
