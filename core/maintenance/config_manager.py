@@ -44,6 +44,20 @@ def _split_script_name(script_name: str) -> Tuple[str, Optional[str]]:
         return module_name, script_key
     return script_name, None
 
+def _find_module_file(modules_dir: str, module_name: str) -> Optional[Path]:
+    """
+    Рекурсивно ищет файл <module_name>.yaml в modules_dir и поддиректориях.
+
+    Возвращает Path первого найденного файла или None.
+    """
+    base = Path(modules_dir)
+    if not base.is_dir():
+        return None
+    target = f"{module_name}.yaml"
+    for path in base.rglob(target):
+        if path.is_file():
+            return path
+    return None
 
 def _load_yaml(path: Path) -> Dict[str, Any]:
     """
@@ -159,7 +173,7 @@ def get_config(
     """
     Возвращает итоговую конфигурацию для скрипта.
 
-    Приоритет: configs/modules/<module>.yaml > configs/config.yaml.
+    Приоритет: configs/modules/*/<module>.yaml > configs/config.yaml.
 
     Поддерживает два формата script_name:
         '<module>-<Script>' — скрипт с дефисом.
@@ -184,8 +198,8 @@ def get_config(
     )
 
     # --- Модульный конфиг (высший приоритет) ---
-    module_file = Path(modules_dir) / f"{module_name}.yaml"
-    module_data = _load_yaml(module_file)
+    module_file = _find_module_file(modules_dir, module_name)
+    module_data = _load_yaml(module_file) if module_file else {}
     module_config = _extract_from_module_file(
         data=module_data,
         script_key=script_key,
