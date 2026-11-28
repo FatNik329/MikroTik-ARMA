@@ -37,7 +37,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 # Модули core/
-from core.maintenance.config_manager import get_config
+from core.maintenance.config_manager import get_config, _find_module_file, DEFAULT_MODULES_DIR
 
 # Настройка логгирования
 def setup_logger():
@@ -327,15 +327,15 @@ class MikroTikSyncer:
             raise
 
     def _log_config_sources(self, slave_settings: Dict[str, Any], mikrotik_config: Dict[str, Any]):
-        """Логирует, откуда взяты параметры конфигурации (A1/F)."""
+        """Логирует, откуда получены параметры конфигурации"""
         global_path = Path('configs/config.yaml')
-        module_path = Path('configs/modules/sync_slave.yaml')
+        module_path = _find_module_file(DEFAULT_MODULES_DIR, 'sync_slave')
 
         # Источники секции sync_slave
         sources = []
         if global_path.exists() and self._yaml_has_section(global_path, 'sync_slave'):
             sources.append(str(global_path))
-        if module_path.exists():
+        if module_path is not None:
             sources.append(str(module_path))
 
         if sources:
@@ -345,7 +345,7 @@ class MikroTikSyncer:
         else:
             self.logger.warning(
                 f"Конфигурация sync_slave не найдена "
-                f"ни в {global_path}, ни в {module_path}"
+                f"ни в {global_path}, ни в {DEFAULT_MODULES_DIR}/**/sync_slave.yaml"
             )
 
         # Параметры, переопределённые mikrotik.yaml
