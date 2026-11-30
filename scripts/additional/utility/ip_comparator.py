@@ -368,7 +368,7 @@ class IPComparator:
                 cross_dir_ips[ip_str] = entries
 
         if cross_dir_ips:
-            logging.info(f"------ ПЕРЕСЕЧЕНИЯ АДРЕСОВ ОБНАРУЖЕНЫ ------")
+            logging.warning(f"------ ПЕРЕСЕЧЕНИЯ АДРЕСОВ ОБНАРУЖЕНЫ ------")
             logging.info(f"{len(cross_dir_ips)} адресов, встречающихся в разных листах:")
 
             dir_stats = {}
@@ -533,7 +533,7 @@ class IPComparator:
                     for ip_str, networks in membership_result.items():
                         if not membership_found:
                             membership_found = True
-                            logging.info("------ ОБНАРУЖЕНЫ ВХОЖДЕНИЯ IP В ПОДСЕТИ ------")
+                            logging.warning("------ ОБНАРУЖЕНЫ ВХОЖДЕНИЯ IP В ПОДСЕТИ ------")
 
                         clean_dir1 = str(Path(dir1))
                         clean_dir2 = str(Path(dir2))

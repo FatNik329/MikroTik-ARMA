@@ -9,9 +9,15 @@ env/
 security/
 backups/
 images/
+.arma-staging/
+backup/
 
 # Ignore Files
 configs/config.yaml
 configs/address_lists.yaml
-run.sh
-tree.txt
+run.*
+tree.*
+release.*
+MikroTik-ARMA-*.tar.gz
+checksums.sha256
+project-manifest.yaml

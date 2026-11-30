@@ -165,13 +165,13 @@ def connect_to_mikrotik(host: str, username: str, password: str, port: int, ssl_
         # Обработка ошибки авторизации
         error_msg = str(e)
         if "invalid user name or password" in error_msg:
-            logging.error(f"Ошибка авторизации на устройстве {host}. Проверьте учётные данные (логин, пароль).")
+            logging.warning(f"Не удалось авторизоваться на устройстве {host}. Проверьте учётные данные (логин, пароль).")
         else:
             logging.error(f"Ошибка связи с устройством {host}: {error_msg}")
         return None
 
     except RouterOsApiConnectionError as e:
-        logging.error(f"Ошибка подключения к {host}: {e}")
+        logging.warning(f"Не удалось подключиться к {host}: {e}")
         return None
 
     except Exception as e:
@@ -674,7 +674,7 @@ def process_single_device(device_ip: str) -> bool:
     pool = connect_to_mikrotik(device_ip, username, password, port, ssl_flag)
 
     if not pool:
-        logging.error(f"Не удалось подключиться к устройству {device_ip}")
+        logging.debug(f"Не удалось подключиться к устройству {device_ip}")
         return False
 
     try:
