@@ -161,6 +161,97 @@ class ErrorCache:
         except Exception as e:
             logger.error(f"Ошибка очистки кэша ошибки для {script_category}/{script_name}: {e}")
 
+class WarningCache:
+    """Кэш отправленных WARNING-событий по тексту (pattern + line).
+
+    Ключ: <category>__<script_name>__<sha1(pattern\nline)>
+    Файл хранит ISO-время последней отправки события.
+    """
+
+    def __init__(self, base_dir: Path):
+        self.cache_dir = base_dir / 'cache' / 'main_start' / 'cache_warning'
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            logger.debug(f"Директория кэша WARNING: {self.cache_dir}")
+        except Exception as e:
+            logger.error(f"Ошибка создания директории кэша WARNING: {e}")
+            raise
+
+    # Паттерны timestamp, которые вырезаются перед хэшированием.
+    # Сначала специфичные (с миллисекундами/ISO),
+    # далее общие
+    _TS_PATTERNS = [
+        # 2026-11-28 14:40:03,123  /  2026-11-28 14:40:03.123
+        re.compile(r'\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[.,]\d+'),
+        # 2026-11-28 14:40:03  /  2026-11-28T14:40:03
+        re.compile(r'\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}'),
+        # 28-11-2026 14:40:03  /  28.11.2026 14:40:03
+        re.compile(r'\d{2}[-./]\d{2}[-./]\d{4}[ T]\d{2}:\d{2}:\d{2}'),
+        # время в начале строки (с опциональным разделителем)
+        re.compile(r'^\s*\d{2}:\d{2}:\d{2}\s*[-–—]?\s*'),
+    ]
+
+    @classmethod
+    def _normalize_line(cls, line: str) -> str:
+        """Убирает timestamp-паттерны из строки лога для стабильного ключа кэша.
+
+        Числа, пути, слова - не трогаются: различают события по смыслу.
+        """
+        result = line
+        for pat in cls._TS_PATTERNS:
+            result = pat.sub('<TS>', result)
+        # Схлопывает повторные пробелы/плейсхолдеры, чтобы ' <TS>  <TS> ' -> ' <TS> '
+        result = re.sub(r'(\s*<TS>\s*)+', ' <TS> ', result).strip()
+        return result
+
+    def _make_key(self, script_category: str, script_name: str,
+                  pattern: str, line: str) -> str:
+        import hashlib
+        normalized_line = self._normalize_line(line)
+        raw = f"{pattern}\n{normalized_line}".encode('utf-8')
+        digest = hashlib.sha1(raw).hexdigest()
+        safe_cat = re.sub(r'[^A-Za-z0-9_.-]', '_', script_category)
+        safe_scr = re.sub(r'[^A-Za-z0-9_.-]', '_', script_name)
+        return f"{safe_cat}__{safe_scr}__{digest}"
+
+    def _get_cache_path(self, key: str) -> Path:
+        return self.cache_dir / f"{key}.warning"
+
+    def get_last_sent_time(self, script_category: str, script_name: str,
+                           pattern: str, line: str) -> datetime | None:
+        cache_file = self._get_cache_path(
+            self._make_key(script_category, script_name, pattern, line)
+        )
+        if not cache_file.exists():
+            return None
+        try:
+            with open(cache_file, 'r') as f:
+                return datetime.fromisoformat(f.read().strip())
+        except Exception as e:
+            logger.error(f"Ошибка чтения кэша WARNING {cache_file}: {e}")
+            return None
+
+    def is_warning_cached(self, script_category: str, script_name: str,
+                          pattern: str, line: str, cache_hours: float) -> bool:
+        """True — событие уже отправлялось недавно и должно быть пропущено."""
+        last_sent = self.get_last_sent_time(script_category, script_name, pattern, line)
+        if last_sent is None:
+            return False
+        elapsed_hours = (datetime.now() - last_sent).total_seconds() / 3600
+        return elapsed_hours < cache_hours
+
+    def update_warning_timestamp(self, script_category: str, script_name: str,
+                                 pattern: str, line: str) -> None:
+        try:
+            cache_file = self._get_cache_path(
+                self._make_key(script_category, script_name, pattern, line)
+            )
+            with open(cache_file, 'w') as f:
+                f.write(datetime.now().isoformat())
+            logger.debug(f"Обновлён кэш WARNING: {cache_file.name}")
+        except Exception as e:
+            logger.error(f"Ошибка обновления кэша WARNING: {e}")
+
 class ProjectOrchestrator:
     def __init__(self):
         self.base_dir = Path(__file__).parent.parent
@@ -189,6 +280,8 @@ class ProjectOrchestrator:
         self.script_cache = ScriptCache(self.base_dir)
         self.notify_config = {}
         self.error_cache = None
+        self.warning_cache = None
+        self.cache_warning_hours: float | None = None
 
         # Инициализация флага завершения
         self._shutdown_requested = False
@@ -696,10 +789,49 @@ class ProjectOrchestrator:
                 break
 
     def send_log_alert(self, pattern: str, line: str, script_category: str, script_name: str) -> None:
-        """Буферизует WARNING-событие из мониторинга логов."""
+        """Буферизует WARNING-событие из мониторинга логов.
+
+        - Кэш (cache_warning): если такое же событие (pattern + line) для
+          этого скрипта уже отправлялось недавно — событие отбрасывается.
+        - Дедуп внутри прогона: одинаковые события (category+script+pattern+line)
+          схлопываются в одно с счётчиком повторов (поле "count").
+        - Timestamp в кэш пишется НЕ здесь, а в flush_warning_notifications()
+          после фактической отправки.
+        """
+        stripped_line = line.strip()
+
+        # Кэш WARNING по тексту (pattern + line)
+        if (self.warning_cache is not None
+                and self.cache_warning_hours is not None
+                and self.warning_cache.is_warning_cached(
+                    script_category, script_name,
+                    pattern, stripped_line,
+                    self.cache_warning_hours
+                )):
+            logger.info(
+                f"[WARN_CACHE] WARNING пропущен (закэширован): "
+                f"{script_category}/{script_name}, шаблон={pattern!r}"
+            )
+            return
+
+        # Дедуп внутри буфера текущего прогона
+        for ev in self._warning_events:
+            if (ev.get("kind") == "log_pattern"
+                    and ev["category"] == script_category
+                    and ev["script"] == script_name
+                    and ev["pattern"] == pattern
+                    and ev["line"] == stripped_line):
+                ev["count"] = ev.get("count", 1) + 1
+                ev["last_time"] = datetime.now()
+                logger.debug(
+                    f"[WARN_DEDUP] Повтор WARNING для {script_category}/{script_name} "
+                    f"(count={ev['count']})"
+                )
+                return
+
         message = (f"Обнаружен шаблон в логах скрипта {script_category}/{script_name}\n"
                    f"Шаблон: {pattern}\n"
-                   f"Строка лога: {line.strip()}")
+                   f"Строка лога: {stripped_line}")
 
         logger.warning(f"Мониторинг логов: {message}")
 
@@ -708,8 +840,10 @@ class ProjectOrchestrator:
             "script":    script_name,
             "base_name": self._get_base_script_name(script_name),
             "pattern":   pattern,
-            "line":      line.strip(),
+            "line":      stripped_line,
             "time":      datetime.now(),
+            "last_time": datetime.now(),
+            "count":     1,
             "kind":      "log_pattern",
         })
 
@@ -762,12 +896,14 @@ class ProjectOrchestrator:
                 for ev in evs:
                     ts = ev["time"].strftime("%Y-%m-%d %H:%M:%S")
                     if ev["kind"] == "log_pattern":
-                        lines_plain.append(f"      [{ts}] {ev['script']}")
+                        cnt = ev.get("count", 1)
+                        cnt_suffix = f" (повторов: {cnt})" if cnt > 1 else ""
+                        lines_plain.append(f"      [{ts}] {ev['script']}{cnt_suffix}")
                         lines_plain.append(f"         шаблон: {ev['pattern']}")
                         lines_plain.append(f"         строка: {ev['line']}")
                         html_parts.append(
                             f"<li><b>{html.escape(ev['script'])}</b> — "
-                            f"<code>{ts}</code><br>"
+                            f"<code>{ts}</code>{html.escape(cnt_suffix)}<br>"
                             f"шаблон: <code>{html.escape(str(ev['pattern']))}</code><br>"
                             f"строка: <code>{html.escape(str(ev['line']))}</code></li>"
                         )
@@ -923,16 +1059,18 @@ class ProjectOrchestrator:
 
         Email: одним сгруппированным письмом.
         Telegram:
-          - 0 событий          -> ничего
-          - 1..9 событий       -> поштучно, каждое отдельным сообщением
-          - >= 10 событий      -> одним файлом (.log)
+          - 1..9 уникальных событий  -> поштучно, каждое отдельным сообщением
+          - >= 10 уникальных событий -> одним файлом (.log)
+
+        После отправки - записывается timestamp в WarningCache (cache_warning),
+        после в течение N часов такие же события не отправляются повторно.
         """
         if not self._warning_events:
             return
 
         plain, html_body = self._format_warning_report(self._warning_events)
 
-        # Email — сгруппированный
+        # Email - сгруппированный
         if self.config.get('settings_notify', {}).get('email', 'false').lower() == 'true':
             self._send_email_log_monitoring(plain, html_body)
         else:
@@ -949,7 +1087,16 @@ class ProjectOrchestrator:
         else:
             logger.debug("WARNING-буфер не отправлен в Telegram: telegram отключён в конфиге")
 
-        # Сброс буфера
+        # Запись timestamp в кэш WARNING после фактической отправки
+        if self.warning_cache is not None and self.cache_warning_hours is not None:
+            for ev in self._warning_events:
+                if ev.get("kind") == "log_pattern":
+                    self.warning_cache.update_warning_timestamp(
+                        ev["category"], ev["script"],
+                        str(ev["pattern"]), str(ev["line"])
+                    )
+
+        # Сброс буфера, повторный прогон не отправит дубли
         self._warning_events.clear()
 
     def run_script(self, script_category: str, script_name: str, base_name: str) -> bool:
@@ -1299,6 +1446,27 @@ class ProjectOrchestrator:
             self.send_push_heartbeat(is_fatal=True)
             sys.exit(1)
 
+        # Кэш WARNING-сообщений (cache_warning)
+        raw_cw = (self.config.get('settings_cache', {})
+                  .get('cache_warning', 'none'))
+        try:
+            raw_cw_str = (str(raw_cw).strip().lower()
+                          if not isinstance(raw_cw, str)
+                          else raw_cw.strip().lower())
+
+            if raw_cw_str in ('none', '', 'false', 'off', '0'):
+                self.cache_warning_hours = None
+                self.warning_cache = None
+                logger.info("Кэш WARNING-сообщений отключён (cache_warning: none)")
+            else:
+                self.cache_warning_hours = float(raw_cw_str)
+                self.warning_cache = WarningCache(self.base_dir)
+                logger.info(f"Кэш WARNING-сообщений активен: {self.cache_warning_hours} ч")
+        except Exception as e:
+            logger.error(f"Ошибка инициализации кэша WARNING: {e}")
+            self.cache_warning_hours = None
+            self.warning_cache = None
+
         # Режим проверки -> вывод информации
         if check_only:
             self.print_scripts_info()
@@ -1400,3 +1568,4 @@ if __name__ == "__main__":
         logging.getLogger().setLevel(logging.ERROR)
 
     orchestrator.run(check_only=args.check_scripts)
+
