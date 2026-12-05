@@ -1,0 +1,75 @@
+project: MikroTik-ARMA
+release_manifest: 1.0.0
+
+structure:
+  managed:
+    dir:
+      - match: core/**
+        action: overwrite
+        description: "Core modules project"
+      - match: scripts/**
+        action: overwrite
+        description: "Main logic project"
+      - match: configs/example-configs/**
+        action: overwrite
+        description: "Key examples configuration"
+    files:
+      - match: project-manifest.yaml
+        action: overwrite
+        description: "Project structure"
+      - match: VERSION
+        action: overwrite
+        description: "Version file"
+      - match: requirements.txt
+        action: overwrite
+        description: "List of dependencies"
+      - match: setup.sh
+        action: overwrite
+        description: "Project deployment script"
+
+  template_clients:
+    dir:
+      - match: scripts/additional/filter_results_dns/**
+        template: scripts/additional/filter_results_dns/*-ExampleScript.py.example
+        action: overwrite_if_template_match
+        description: "A group of scripts - filter_results_dns"
+      - match: scripts/additional/ip_analyst/**
+        template: scripts/additional/ip_analyst/*-ExampleScript.py.example
+        action: overwrite_if_template_match
+        description: "A group of scripts - ip_analyst"
+      - match: scripts/additional/json_to_txt/**
+        template: scripts/additional/json_to_txt/*-ExampleList.py.example
+        action: overwrite_if_template_match
+        description: "A group of scripts - json_to_txt"
+      - match: scripts/additional/yaml_to_txt/**
+        template: scripts/additional/yaml_to_txt/*-ExampleList.py.example
+        action: overwrite_if_template_match
+        description: "A group of scripts - yaml_to_txt"
+
+  user_owned:
+    dir:
+      - match: raw-data/**
+        action: never
+        description: "Raw project data"
+      - match: output-data/**
+        action: never
+        description: "Output project data"
+      - match: logs/**
+        action: never
+        description: "Logs project"
+      - match: configs/**
+        action: never
+        description: "Working configuration"
+      - match: security/**
+        action: never
+        description: "Secrets of the project"
+      - match: cache/**
+        action: ignore
+        description: "Cache data"
+
+    files:
+      - match: run.sh
+        action: never
+        description: "Project orchestrator launch script"
+
+  removed: []
