@@ -46,36 +46,98 @@ from core.maintenance.config_manager import get_config
 #   configs/modules/ip_comparator.yaml (высший приоритет)
 DEFAULTS = {
     "directories_paths": [
-        "raw-data/notSNG/RouteList/",
-        "raw-data/Russia-Domain/RouteList/",
-        "raw-data/ExampleList/TXT/",
+        ["raw-data/ExampleList1/RouteList/", "ExampleList1"],
+        ["raw-data/ExampleList2/RouteList/", "ExampleList2"],
+        ["raw-data/ExampleList3/RouteList/", "ExampleList3"],
     ],
+    "lists_of_exceptions": [],
     "log_level": "INFO",
     "membership_check": False,
     "thread_pool_size": 16,
     "recursive": True,
-    "use_threading": True,
 }
 # ==================================================
+
+def _parse_directories_paths(raw: List) -> List[Tuple[Path, str]]:
+    """
+    Нормализует directories_paths к списку (Path, sheet_name).
+    Элементы не в формате [путь, имя] — warn + игнор.
+    Идемпотентна: если на входе уже List[Tuple[Path, str]] — возвращает как есть.
+    """
+    result: List[Tuple[Path, str]] = []
+    for idx, item in enumerate(raw, 1):
+        # Идемпотентность: уже нормализованный кортеж
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], Path):
+            result.append(item)
+            continue
+
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], str) and item[0].strip()
+            and isinstance(item[1], str) and item[1].strip()
+        ):
+            result.append((Path(item[0]), item[1].strip()))
+        else:
+            logging.warning(
+                f"directories_paths[{idx}]: элемент {item!r} не в формате "
+                f"[путь, имя_листа] — директория игнорируется"
+            )
+    return result
 
 class IPComparator:
     """Класс для сравнения IP-адресов в файлах"""
 
     def __init__(
         self,
-        directories_paths: List[str],
+        directories_paths: List,
+        lists_of_exceptions: Optional[List[str]] = None,
         recursive: bool = True,
-        use_threading: bool = True,
         log_level: str = "INFO",
         membership_check: bool = False,
         thread_pool_size: int = 16,
     ):
-        self.directories_paths = [Path(path) for path in directories_paths]
+        # Нормализация directories_paths → List[(Path, sheet_name)]
+        self.directories: List[Tuple[Path, str]] = _parse_directories_paths(directories_paths)
+        # Для обратной совместимости с местами, где используется self.directories_paths
+        self.directories_paths = [p for p, _ in self.directories]
+
+        # Карта: str(dir_path) -> sheet_name
+        self.sheet_names: Dict[str, str] = {
+            str(p): name for p, name in self.directories
+        }
+
+        # Валидация lists_of_exceptions
+        self.exceptions: Set[str] = set()
+        if lists_of_exceptions is not None:
+            if not isinstance(lists_of_exceptions, (list, tuple)):
+                logging.warning(
+                    f"lists_of_exceptions: ожидался список, получено "
+                    f"{type(lists_of_exceptions).__name__} — игнорируется"
+                )
+            else:
+                for idx, name in enumerate(lists_of_exceptions, 1):
+                    if isinstance(name, str) and name.strip():
+                        self.exceptions.add(name.strip())
+                    else:
+                        logging.warning(
+                            f"lists_of_exceptions[{idx}]: некорректное значение "
+                            f"{name!r} — игнорируется"
+                        )
+
+        # Warn про имена из исключений, которых нет среди директорий
+        known_names = set(self.sheet_names.values())
+        for name in sorted(self.exceptions - known_names):
+            logging.warning(
+                f"lists_of_exceptions: имя листа '{name}' не найдено среди "
+                f"directories_paths — игнорируется"
+            )
+
         self.recursive = recursive
         self.log_level = log_level
         self.membership_check = membership_check
-        self.thread_pool_size = thread_pool_size if use_threading else 0
-        self.use_threading = use_threading and self.thread_pool_size > 0
+        self.thread_pool_size = thread_pool_size
+        self.use_threading = self.thread_pool_size > 0
 
         self.files_data: Dict[str, Set[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]] = {}
         self.directory_files_data: Dict[str, Dict[str, Set[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]]] = {}
@@ -116,6 +178,14 @@ class IPComparator:
         )
 
         logging.debug(f"Лог-файл: {log_path}")
+
+    def _is_pair_excluded(self, dir1: str, dir2: str) -> bool:
+        """True, если оба листа в lists_of_exceptions (попарный запрет)."""
+        if not self.exceptions:
+            return False
+        name1 = self.sheet_names.get(dir1)
+        name2 = self.sheet_names.get(dir2)
+        return name1 in self.exceptions and name2 in self.exceptions
 
     def parse_ip(self, ip_str: str) -> Optional[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]:
         """
@@ -190,7 +260,7 @@ class IPComparator:
         """Поиск всех TXT файлов в указанных директориях"""
         dir_files = {}
 
-        for dir_path in self.directories_paths:
+        for dir_path, _sheet_name in self.directories:
             if not dir_path.exists():
                 logging.warning(f"Директория не существует: {dir_path}")
                 continue
@@ -363,9 +433,21 @@ class IPComparator:
 
         cross_dir_ips = {}
         for ip_str, entries in ip_index.items():
-            unique_dirs = set(dir_path for dir_path, _ in entries)
+            # Оставляет только вхождения, для которых есть хотя бы одна
+            # разрешённая (не исключённая) пара с другим вхождением
+            filtered_entries = []
+            for dir_path, file_path in entries:
+                has_allowed = any(
+                    other_dir != dir_path
+                    and not self._is_pair_excluded(dir_path, other_dir)
+                    for other_dir, _ in entries
+                )
+                if has_allowed:
+                    filtered_entries.append((dir_path, file_path))
+
+            unique_dirs = set(d for d, _ in filtered_entries)
             if len(unique_dirs) > 1:
-                cross_dir_ips[ip_str] = entries
+                cross_dir_ips[ip_str] = filtered_entries
 
         if cross_dir_ips:
             logging.warning(f"------ ПЕРЕСЕЧЕНИЯ АДРЕСОВ ОБНАРУЖЕНЫ ------")
@@ -375,21 +457,39 @@ class IPComparator:
 
             for ip_str, entries in sorted(cross_dir_ips.items()):
                 logging.info(f"  {ip_str}:")
+
+                # Группировка файлов по директориям
                 dir_groups = {}
                 for dir_path, file_path in entries:
-                    if dir_path not in dir_groups:
-                        dir_groups[dir_path] = []
-                    dir_groups[dir_path].append(file_path)
+                    dir_groups.setdefault(dir_path, []).append(file_path)
 
-                for dir_path, files in dir_groups.items():
-                    clean_path = str(Path(dir_path))
-                    logging.info(f"    - {clean_path} ({len(files)} файлов):")
-                    for file_path in files:
-                        logging.info(f"        * {Path(file_path).name}")
+                # Формирует только разрешённые пары директорий
+                dir_list = list(dir_groups.keys())
+                shown_pairs = set()
+                for i in range(len(dir_list)):
+                    for j in range(i + 1, len(dir_list)):
+                        d1, d2 = dir_list[i], dir_list[j]
+                        if self._is_pair_excluded(d1, d2):
+                            continue
+                        pair_key = tuple(sorted((d1, d2)))
+                        if pair_key in shown_pairs:
+                            continue
+                        shown_pairs.add(pair_key)
 
-                    if dir_path not in dir_stats:
-                        dir_stats[dir_path] = set()
-                    dir_stats[dir_path].add(ip_str)
+                        logging.info(f"    {str(Path(d1))} ↔ {str(Path(d2))}:")
+                        for d, other in ((d1, d2), (d2, d1)):
+                            logging.info(f"      [{str(Path(d))}]")
+                            for fp in sorted(dir_groups[d]):
+                                logging.info(f"        * {Path(fp).name}")
+
+                # Статистика по директориям - только для директорий,
+                # участвующих хотя бы в одной разрешённой паре
+                for d in dir_list:
+                    if any(
+                        self._is_pair_excluded(d, o) is False and o != d
+                        for o in dir_list
+                    ):
+                        dir_stats.setdefault(d, set()).add(ip_str)
 
             logging.info("\n" + "=" * 80)
             logging.info("СТАТИСТИКА ПО ДИРЕКТОРИЯМ С ТОЧНЫМИ СОВПАДЕНИЯМИ:")
@@ -523,6 +623,10 @@ class IPComparator:
                 if dir1 == dir2:
                     continue
 
+                if self._is_pair_excluded(dir1, dir2):
+                    logging.debug(f"Пара ({dir1}, {dir2}) исключена из проверки подсетей")
+                    continue
+
                 all_networks_dir2 = set()
                 for file2, networks in dir_networks[dir2].items():
                     all_networks_dir2.update(networks)
@@ -622,10 +726,13 @@ class IPComparator:
         logging.info(f"Многопоточное чтение: {'ВКЛЮЧЕНО' if self.use_threading else 'ОТКЛЮЧЕНО'}")
         if self.use_threading:
             logging.info(f"Количество потоков: {self.thread_pool_size}")
-        logging.info(f"Всего директорий указано: {len(self.directories_paths)}")
-        for idx, path in enumerate(self.directories_paths, 1):
-            clean_path = str(Path(path))
-            logging.info(f"  {idx}. {clean_path}")
+        logging.info(f"Всего директорий указано: {len(self.directories)}")
+        for idx, (path, sheet_name) in enumerate(self.directories, 1):
+            logging.info(f"  {idx}. {path} (лист: {sheet_name})")
+        if self.exceptions:
+            logging.info(f"Листы-исключения (не сравниваются между собой): {sorted(self.exceptions)}")
+        else:
+            logging.info("Листы-исключения: нет")
         logging.info("=" * 43)
 
         if self.load_files():
@@ -660,15 +767,19 @@ def main():
     # Конфиг переопределяет дефолты
     final = {**DEFAULTS, **{k: v for k, v in cfg.items() if v is not None}}
 
-    directories_paths = final["directories_paths"]
-    if not directories_paths or len(directories_paths) < 2:
-        logging.error("Требуется минимум 2 директории для сравнения.")
+    raw_dirs = final["directories_paths"]
+    parsed_dirs = _parse_directories_paths(raw_dirs)
+    if len(parsed_dirs) < 2:
+        logging.error(
+            f"Требуется минимум 2 валидные директории для сравнения "
+            f"(после валидации: {len(parsed_dirs)})."
+        )
         return
 
     comparator = IPComparator(
-        directories_paths=directories_paths,
+        directories_paths=parsed_dirs,
+        lists_of_exceptions=final.get("lists_of_exceptions", []),
         recursive=final["recursive"],
-        use_threading=final["use_threading"],
         log_level=final["log_level"],
         membership_check=final["membership_check"],
         thread_pool_size=final["thread_pool_size"],

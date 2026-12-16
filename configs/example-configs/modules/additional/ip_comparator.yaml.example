@@ -3,11 +3,18 @@
 # Рабочая конфигурация хранится в configs/modules/*.yaml
 # ===================================================================
 
-# Укажите список абсолютных путей до директорий TXT файлов с IP адресами (примеры)
+# Путь к директориям с IP адресами и подсетями.
+# Формат: ["путь к директории", "имя листа"]. Если имя листа не указано, путь для сравнения игнорируется.
 directories_paths:
-  - "raw-data/ExampleList1/RouteList/"
-  - "raw-data/ExampleList2/RouteList/"
-  - "raw-data/ExampleList3/RouteList/"
+  - ["raw-data/ExampleList1/RouteList/", "ExampleListName1"]
+  - ["raw-data/ExampleList2/RouteList/", "ExampleListName2"]
+  - ["raw-data/ExampleList3/RouteList/", "ExampleListName3"]
+
+# Список листов для исключения сравнения пересечений между собой
+# Пустой список - все списки сравниваются по пересечениям
+lists_of_exceptions:
+  - ExampleListName1
+  - ExampleListName3
 
 # Уровень логирования (DEBUG - детальный, INFO - только ключевые моменты)
 log_level: "INFO"
