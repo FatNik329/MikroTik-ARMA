@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Скрипт-демон DNS Logs Collector
 Собирает логи DNS сервисов из named pipe и сохраняет в JSONL с ротацией по времени
@@ -28,19 +27,20 @@ project_root = current_file.parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 from core.maintenance.monitoring import MonitoringCore, BaseHealthCheckHandler
+from core.maintenance.config_manager import get_config, _deep_merge
 
-# Конфигурация по умолчанию
+# === Конфигурация по умолчанию. legacy - используется в качестве Fallback ===
 DEFAULT_CONFIG = {
     # Входные данные
     "input": {
-        "pipe_path": "/tmp/example_dns_queries",  # файл или директория с .pipe файлами
+        "pipe_path": "/tmp/query.pipe",  # файл или директория с .pipe файлами
     },
 
     # Выходные данные
     "output": {
-        "directory": "/path/to/storage/dns_logs_jsonl",      # Путь сохранения выходных данных
-        "filename_pattern": "dns_queries_%Y-%m-%d.jsonl",    # Паттерн сохраняемых данных
-        "retention_days": 14,                                # удалять файлы старше N дней
+        "directory": "logs/daemon/dns_logs_collector",      # Путь сохранения выходных данных
+        "filename_pattern": "dns_queries_%Y-%m-%d.jsonl",  # Паттерн сохраняемых данных
+        "retention_days": 14,                              # удалять файлы старше N дней
     },
 
     # Обработка данных
@@ -53,7 +53,7 @@ DEFAULT_CONFIG = {
     # Плагины для обработки логов сервисов
     "plugins": {
         "directory": "core/plugins/dns_collect",     # путь к директории с плагинами
-        "enabled_plugins": ["dnscrypt", "dnsmasq"],  # список включенных плагинов ("" - использует все плагины)
+        "enabled_plugins": ["dnscrypt"],  # список включенных плагинов ("" - использует все плагины)
         "plugin_suffix": "_logs.py",                 # суффикс плагинов
     },
 
@@ -72,6 +72,76 @@ DEFAULT_CONFIG = {
     }
 }
 
+_REQUIRED_KEYS = [
+    ('input', 'pipe_path'),
+    ('output', 'directory'),
+    ('plugins', 'directory'),
+    ('processing', 'batch_size'),
+    ('processing', 'flush_interval_sec'),
+    ('logging', 'level'),
+]
+
+def _validate_config(config: Dict[str, Any]) -> None:
+    """Проверяет наличие обязательных ключей."""
+    for section, key in _REQUIRED_KEYS:
+        sec = config.get(section)
+        if not isinstance(sec, dict) or key not in sec:
+            logging.warning(
+                f"Конфигурация: отсутствует обязательный ключ "
+                f"'{section}.{key}' — используется fallback"
+            )
+
+def load_config(script_name: str = "dns_logs_collector") -> Dict[str, Any]:
+    """
+    Загружает конфигурацию скрипта через config_manager и мержит поверх
+    DEFAULT_CONFIG (fallback). Модульный YAML имеет приоритет над fallback.
+
+    Args:
+        script_name: Имя скрипта без дефиса (плоский модульный конфиг).
+
+    Returns:
+        Итоговый словарь параметров (DEFAULT_CONFIG + YAML).
+    """
+    try:
+        file_config = get_config(script_name)
+    except Exception as e:
+        logging.warning(
+            f"Не удалось загрузить конфигурацию через config_manager: {e}. "
+            f"Используется DEFAULT_CONFIG."
+        )
+        return dict(DEFAULT_CONFIG)
+
+    if not file_config:
+        logging.warning(
+            f"Конфигурация {script_name} не найдена в YAML. "
+            f"Используется DEFAULT_CONFIG."
+        )
+        return dict(DEFAULT_CONFIG)
+
+    # Слияние: YAML поверх DEFAULT_CONFIG (глубокий merge)
+    merged = _deep_merge(DEFAULT_CONFIG, file_config)
+
+    # Уведомление о переопределённых ключах верхнего уровня
+    overridden = [
+        key for key in file_config
+        if key in DEFAULT_CONFIG and DEFAULT_CONFIG[key] != file_config[key]
+    ]
+    if overridden:
+        logging.info(
+            f"Конфигурация {script_name}: переопределены секции: "
+            f"{', '.join(sorted(overridden))}"
+        )
+
+    _validate_config(merged)
+    return merged
+
+def _resolve_path(path_value: str) -> Path:
+    """Резолвит путь относительно project_root, если он не абсолютный."""
+    p = Path(path_value)
+    if p.is_absolute():
+        return p
+    return (project_root / p).resolve()
+
 class PluginManager:
     """Менеджер плагинов обработки логов"""
 
@@ -82,7 +152,7 @@ class PluginManager:
 
     def load_plugins(self):
         """Загрузка всех плагинов"""
-        plugins_dir = Path(self.config['plugins']['directory'])
+        plugins_dir = _resolve_path(self.config['plugins']['directory'])
         plugin_suffix = self.config['plugins']['plugin_suffix']
         enabled_plugins = self.config['plugins']['enabled_plugins']
 
@@ -235,6 +305,7 @@ class PipeReader:
         self.pipe_path = Path(pipe_path)
         self.watch_directory = watch_directory
         self.pipes = {}
+        self.pipe_inodes = {}
         self.running = False
         self.threads = []
 
@@ -277,7 +348,16 @@ class PipeReader:
                 fd = os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK)
                 pipe = os.fdopen(fd, 'r', encoding='utf-8', errors='ignore')
 
-                logging.info(f"Успешно открыт pipe: {pipe_path}")
+                # Запоминает inode реально открытого FIFO
+                try:
+                    self.pipe_inodes[pipe_path] = os.fstat(fd).st_ino
+                except OSError as e:
+                    logging.warning(f"Не удалось получить inode для {pipe_path}: {e}")
+
+                logging.info(
+                    f"Успешно открыт pipe: {pipe_path} "
+                    f"(inode={self.pipe_inodes.get(pipe_path)})"
+                )
 
                 # Очистка накопленных данных
                 if first_open:
@@ -307,9 +387,23 @@ class PipeReader:
                         if line:
                             queue.put((pipe_path, line.strip()))
                         else:
-                            if not Path(pipe_path).exists():
-                                logging.warning(f"Pipe файл {pipe_path} был удален или переименован, переоткрывает")
+                            # Проверка FIFO по пути
+                            try:
+                                path_inode = os.stat(pipe_path).st_ino
+                            except FileNotFoundError:
+                                logging.warning(f"Pipe файл {pipe_path} удален, переоткрываем")
                                 break
+                            except OSError as e:
+                                logging.warning(f"Ошибка stat({pipe_path}): {e}, переоткрываем")
+                                break
+
+                            if path_inode != self.pipe_inodes.get(pipe_path):
+                                logging.warning(
+                                    f"Pipe {pipe_path} пересоздан "
+                                    f"(inode {self.pipe_inodes.get(pipe_path)} -> {path_inode}), переоткрываем"
+                                )
+                                break
+
                             time.sleep(0.1)
                     except (IOError, OSError) as e:
                         logging.warning(f"Ошибка чтения из pipe {pipe_path}: {e}, переоткрывает")
@@ -361,10 +455,35 @@ class PipeReader:
                 current_pipes = self.get_pipe_files()
 
                 for pipe_file in current_pipes:
-                    if pipe_file not in self.pipes:
-                        logging.info(f"Обнаружен новый pipe файл: {pipe_file}, запускаем чтение")
+                    needs_start = False
 
-                        # Создает и запускает поток для чтения
+                    if pipe_file not in self.pipes:
+                        needs_start = True
+                        logging.info(f"Обнаружен новый pipe файл: {pipe_file}, запускаем чтение")
+                    else:
+                        try:
+                            cur_inode = os.stat(pipe_file).st_ino
+                        except OSError:
+                            cur_inode = None
+
+                        old_inode = self.pipe_inodes.get(pipe_file)
+                        old_thread = self.pipes.get(pipe_file)
+
+                        if cur_inode is not None and cur_inode != old_inode:
+                            if old_thread is not None and old_thread.is_alive():
+                                # Устаревший поток выйдет по проверке inode в read_pipe
+                                logging.info(
+                                    f"Pipe {pipe_file} пересоздан "
+                                    f"(inode {old_inode} -> {cur_inode}), старый поток дорабатывает"
+                                )
+                            else:
+                                needs_start = True
+                                logging.info(
+                                    f"Pipe {pipe_file} пересоздан "
+                                    f"(inode {old_inode} -> {cur_inode}), перезапуск чтения"
+                                )
+
+                    if needs_start:
                         thread = threading.Thread(
                             target=self.read_pipe,
                             args=(pipe_file, queue),
@@ -406,13 +525,20 @@ class LogWriter:
 
     def __init__(self, config: Dict[str, Any]):
         self.config = config
-        self.output_dir = Path(config['output']['directory'])
+        self.output_dir = _resolve_path(config['output']['directory'])
         self.filename_pattern = config['output']['filename_pattern']
         self.retention_days = config['output']['retention_days']
+
 
         # Текущий файл для записи
         self.current_file = None
         self.current_date = None
+        self.current_filepath = None      # Path, который держит fd
+        self.current_inode = None         # inode, который держит fd
+
+        # Таймер очистки старых файлов (независимо от смены даты)
+        self.cleanup_interval_sec = config['output'].get('cleanup_interval_sec', 3600)
+        self.last_cleanup = 0.0           # 0 => очистка при первой же записи
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -421,39 +547,65 @@ class LogWriter:
         return date_obj.strftime(self.filename_pattern)
 
     def rotate_if_needed(self, record_date: datetime = None):
-        """Проверка и выполнение ротации файлов (только по дате)"""
+        """Проверка ротации: по дате и по подмене inode файла"""
         if record_date is None:
             record_date = datetime.now()
 
         current_date_str = record_date.date().isoformat()
-
-        # Проверка даты
         date_changed = self.current_date != current_date_str
+        filepath = self.output_dir / self.get_filename_for_date(record_date)
 
-        # Если файл используется и дата не изменилась - пропуск
+        # Проверка подмены inode (rename/пересоздание/NFS .nfs*)
+        inode_changed = False
         if self.current_file and not date_changed:
+            try:
+                path_inode = os.stat(filepath).st_ino
+            except FileNotFoundError:
+                path_inode = None
+            except OSError as e:
+                logging.warning(f"Ошибка stat({filepath}): {e}")
+                path_inode = None
+
+            try:
+                fd_inode = os.fstat(self.current_file.fileno()).st_ino
+            except OSError:
+                fd_inode = None
+
+            if path_inode is None or path_inode != fd_inode:
+                inode_changed = True
+                logging.warning(
+                    f"Файл {filepath} подменен/удален "
+                    f"(fd inode={fd_inode}, path inode={path_inode}), переоткрываем"
+                )
+
+        # Если дата не менялась и inode совпадает - пропуск
+        if self.current_file and not date_changed and not inode_changed:
             return
 
+        # Закрывает текущий fd
         if self.current_file:
-            self.current_file.close()
+            try:
+                self.current_file.close()
+            except Exception as e:
+                logging.warning(f"Ошибка закрытия предыдущего файла: {e}")
             self.current_file = None
             self.current_date = None
+            self.current_filepath = None
+            self.current_inode = None
 
-        # Открывает новый файл
-        filename = self.get_filename_for_date(record_date)
-        filepath = self.output_dir / filename
-
+        # Открытие нового файл
         try:
             self.current_file = open(filepath, 'a', encoding='utf-8')
             self.current_date = current_date_str
+            self.current_filepath = filepath
+            self.current_inode = os.fstat(self.current_file.fileno()).st_ino
 
-            if date_changed:
+            if date_changed or inode_changed:
                 file_size = filepath.stat().st_size if filepath.exists() else 0
-                logging.info(f"Открыт файл для записи: {filepath} (размер: {file_size} байт)")
-
-            # Очистка старых файлов (при смене даты)
-            if date_changed:
-                self.cleanup_old_files()
+                logging.info(
+                    f"Открыт файл для записи: {filepath} "
+                    f"(inode={self.current_inode}, размер: {file_size} байт)"
+                )
 
         except Exception as e:
             logging.error(f"Ошибка открытия файла {filepath}: {e}")
@@ -461,6 +613,7 @@ class LogWriter:
 
     def write_record(self, record: Dict[str, Any]):
         """Записать одну запись в лог"""
+        self.maybe_cleanup()
         try:
             # Определяет дату записи
             record_date = None
@@ -496,6 +649,8 @@ class LogWriter:
         if not records:
             return
 
+        self.maybe_cleanup()
+
         try:
             # Определяет дату первой записи
             first_record = records[0]
@@ -525,6 +680,22 @@ class LogWriter:
 
         except Exception as e:
             logging.error(f"Ошибка записи пакета: {e}")
+
+    def maybe_cleanup(self):
+        """Запускает очистку старых файлов не чаще раза в cleanup_interval_sec"""
+        if self.retention_days <= 0:
+            return
+
+        now = time.time()
+        if now - self.last_cleanup < self.cleanup_interval_sec:
+            return
+
+        # Обновляет до вызова
+        self.last_cleanup = now
+        try:
+            self.cleanup_old_files()
+        except Exception as e:
+            logging.error(f"Ошибка очистки старых файлов: {e}")
 
     def cleanup_old_files(self):
         """Удаление старые файлы логов"""
@@ -560,12 +731,16 @@ class LogWriter:
         if self.current_file:
             self.current_file.close()
             self.current_file = None
+            self.current_filepath = None
+            self.current_inode = None
 
 class DNSLogsCollector:
     """Основной класс демона сбора логов"""
 
     def __init__(self, config: Dict[str, Any] = None):
-        self.config = DEFAULT_CONFIG
+        if config is None:
+            config = dict(DEFAULT_CONFIG)
+        self.config = config
         self.running = False
 
         # Инициализация компонентов
@@ -623,9 +798,10 @@ class DNSLogsCollector:
         signal.signal(signal.SIGTERM, self.signal_handler)
         signal.signal(signal.SIGINT, self.signal_handler)
 
-    def setup_logging(self):
-        """Настройка логирования демона"""
-        log_config = self.config['logging']
+    @staticmethod
+    def setup_logging(config: Dict[str, Any]):
+        """Настройка логирования демона (статическая, вызывается до load_config)."""
+        log_config = config['logging']
         log_level = getattr(logging, log_config['level'].upper())
 
         # Очищает существующие обработчики
@@ -640,7 +816,7 @@ class DNSLogsCollector:
 
         # Обработчик файла с ротацией
         if 'file' in log_config:
-            log_file = Path(log_config['file'])
+            log_file = _resolve_path(log_config['file'])
             log_file.parent.mkdir(parents=True, exist_ok=True)
 
             max_bytes = log_config.get('max_size_mb', 10) * 1024 * 1024
@@ -1092,8 +1268,17 @@ def main():
 
     args = parser.parse_args()
 
+    # 1) Логирование по fallback-конфигу
+    DNSLogsCollector.setup_logging(DEFAULT_CONFIG)
+
+    # 2) Загрузка итогового конфига (DEFAULT_CONFIG + YAML)
+    config = load_config("dns_logs_collector")
+
+    # 3) Пере-настройка логирования уже по итоговому конфигу
+    DNSLogsCollector.setup_logging(config)
+
     if args.list_plugins:
-        parser = LogParser(DEFAULT_CONFIG)
+        parser = LogParser(config)
         plugins_info = parser.get_plugins_info()
 
         print("Загруженные плагины:")
@@ -1103,13 +1288,12 @@ def main():
             print(f"    Форматы: {', '.join(info.get('supported_formats', []))}")
         return
 
-
     # Создание и запуск коллектора
-    collector = DNSLogsCollector(DEFAULT_CONFIG)
-    collector.setup_logging()
+    collector = DNSLogsCollector(config)
 
     try:
         collector.start()
+
     except Exception as e:
         logging.error(f"Критическая ошибка: {e}", exc_info=True)
         sys.exit(1)
