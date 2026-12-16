@@ -29,20 +29,20 @@ structure:
 
   template_clients:
     dir:
-      - match: scripts/additional/filter_results_dns/**
-        template: scripts/additional/filter_results_dns/*-ExampleScript.py.example
+      - match: scripts/additional/filter_results_dns/filter_results_dns*.py
+        template: scripts/additional/filter_results_dns/filter_results_dns-ExampleScript.py.example
         action: overwrite_if_template_match
         description: "A group of scripts - filter_results_dns"
-      - match: scripts/additional/ip_analyst/**
-        template: scripts/additional/ip_analyst/*-ExampleScript.py.example
+      - match: scripts/additional/ip_analyst/ip_analyst*.py
+        template: scripts/additional/ip_analyst/ip_analyst-ExampleScript.py.example
         action: overwrite_if_template_match
         description: "A group of scripts - ip_analyst"
-      - match: scripts/additional/json_to_txt/**
-        template: scripts/additional/json_to_txt/*-ExampleList.py.example
+      - match: scripts/additional/json_to_txt/json_to_txt*.py
+        template: scripts/additional/json_to_txt/json_to_txt-ExampleScript.py.example
         action: overwrite_if_template_match
         description: "A group of scripts - json_to_txt"
-      - match: scripts/additional/yaml_to_txt/**
-        template: scripts/additional/yaml_to_txt/*-ExampleList.py.example
+      - match: scripts/additional/yaml_to_txt/yaml_to_txt*.py
+        template: scripts/additional/yaml_to_txt/yaml_to_txt-ExampleScript.py.example
         action: overwrite_if_template_match
         description: "A group of scripts - yaml_to_txt"
 

@@ -20,3 +20,7 @@ tree.*
 release.*
 MikroTik-ARMA-*.tar.gz
 checksums.sha256
+*.tmp
+*.py.new
+*.py.new.tmp
+*.part
