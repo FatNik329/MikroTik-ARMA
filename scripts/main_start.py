@@ -161,20 +161,21 @@ class ErrorCache:
         except Exception as e:
             logger.error(f"Ошибка очистки кэша ошибки для {script_category}/{script_name}: {e}")
 
-class WarningCache:
-    """Кэш отправленных WARNING-событий по тексту (pattern + line).
+class MessageCache:
+    """Кэш отправленных лог-сообщений по тексту (pattern + line).
 
-    Ключ: <category>__<script_name>__<sha1(pattern\nline)>
+    Один класс на все уровни (warning/error/critical/other) —
+    разделение по поддиректориям через аргумент subdir.
+    Ключ: <category>__<script_name>__<sha1(pattern\\nnormalized_line)>
     Файл хранит ISO-время последней отправки события.
     """
-
-    def __init__(self, base_dir: Path):
-        self.cache_dir = base_dir / 'cache' / 'main_start' / 'cache_warning'
+    def __init__(self, base_dir: Path, subdir: str):
+        self.cache_dir = base_dir / 'cache' / 'main_start' / subdir
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            logger.debug(f"Директория кэша WARNING: {self.cache_dir}")
+            logger.debug(f"Директория кэша сообщений ({subdir}): {self.cache_dir}")
         except Exception as e:
-            logger.error(f"Ошибка создания директории кэша WARNING: {e}")
+            logger.error(f"Ошибка создания директории кэша ({subdir}): {e}")
             raise
 
     # Паттерны timestamp, которые вырезаются перед хэшированием.
@@ -231,7 +232,7 @@ class WarningCache:
             logger.error(f"Ошибка чтения кэша WARNING {cache_file}: {e}")
             return None
 
-    def is_warning_cached(self, script_category: str, script_name: str,
+    def is_cached(self, script_category: str, script_name: str,
                           pattern: str, line: str, cache_hours: float) -> bool:
         """True — событие уже отправлялось недавно и должно быть пропущено."""
         last_sent = self.get_last_sent_time(script_category, script_name, pattern, line)
@@ -240,7 +241,7 @@ class WarningCache:
         elapsed_hours = (datetime.now() - last_sent).total_seconds() / 3600
         return elapsed_hours < cache_hours
 
-    def update_warning_timestamp(self, script_category: str, script_name: str,
+    def update_timestamp(self, script_category: str, script_name: str,
                                  pattern: str, line: str) -> None:
         try:
             cache_file = self._get_cache_path(
@@ -280,7 +281,15 @@ class ProjectOrchestrator:
         self.script_cache = ScriptCache(self.base_dir)
         self.notify_config = {}
         self.error_cache = None
-        self.warning_cache = None
+
+        # Кэши лог-сообщений по уровням (warning/error/critical/other)
+        # dict: level -> (MessageCache | None, hours | None)
+        self.msg_caches: Dict[str, tuple] = {
+            'warning':  (None, None),
+            'error':    (None, None),
+            'critical': (None, None),
+            'other':    (None, None),
+        }
         self.cache_warning_hours: float | None = None
 
         # Инициализация флага завершения
@@ -788,6 +797,23 @@ class ProjectOrchestrator:
                 self.send_log_alert(pattern, line, script_category, script_name)
                 break
 
+    _LEVEL_RE = re.compile(r'\b(CRITICAL|ERROR|WARNING)\b')
+
+    def _detect_log_level(self, line: str) -> str:
+        """Определяет уровень лог-строки.
+
+        Приоритет: CRITICAL > ERROR > WARNING.
+        Если ни один не найден — 'other' (DEBUG/INFO/безуровневые).
+        """
+        m = self._LEVEL_RE.search(line)
+        if not m:
+            return 'other'
+        return m.group(1).lower()
+
+    def _get_msg_cache_for_level(self, level: str):
+        """Возвращает (MessageCache | None, hours | None) для уровня."""
+        return self.msg_caches.get(level, (None, None))
+
     def send_log_alert(self, pattern: str, line: str, script_category: str, script_name: str) -> None:
         """Буферизует WARNING-событие из мониторинга логов.
 
@@ -800,19 +826,18 @@ class ProjectOrchestrator:
         """
         stripped_line = line.strip()
 
-        # Кэш WARNING по тексту (pattern + line)
-        if (self.warning_cache is not None
-                and self.cache_warning_hours is not None
-                and self.warning_cache.is_warning_cached(
-                    script_category, script_name,
-                    pattern, stripped_line,
-                    self.cache_warning_hours
-                )):
-            logger.info(
-                f"[WARN_CACHE] WARNING пропущен (закэширован): "
-                f"{script_category}/{script_name}, шаблон={pattern!r}"
-            )
-            return
+        # Кэш по уровню сообщения (warning/error/critical/other)
+        level = self._detect_log_level(stripped_line)
+        cache, cache_hours = self._get_msg_cache_for_level(level)
+
+        if cache is not None and cache_hours is not None:
+            if cache.is_cached(script_category, script_name,
+                               pattern, stripped_line, cache_hours):
+                logger.info(
+                    f"[{level.upper()}_CACHE] Сообщение пропущено (закэшировано): "
+                    f"{script_category}/{script_name}, шаблон={pattern!r}, уровень={level}"
+                )
+                return
 
         # Дедуп внутри буфера текущего прогона
         for ev in self._warning_events:
@@ -1087,14 +1112,17 @@ class ProjectOrchestrator:
         else:
             logger.debug("WARNING-буфер не отправлен в Telegram: telegram отключён в конфиге")
 
-        # Запись timestamp в кэш WARNING после фактической отправки
-        if self.warning_cache is not None and self.cache_warning_hours is not None:
-            for ev in self._warning_events:
-                if ev.get("kind") == "log_pattern":
-                    self.warning_cache.update_warning_timestamp(
-                        ev["category"], ev["script"],
-                        str(ev["pattern"]), str(ev["line"])
-                    )
+        # --- Запись timestamp в кэш соответствующего уровня ПОСЛЕ отправки ---
+        for ev in self._warning_events:
+            if ev.get("kind") != "log_pattern":
+                continue
+            level = self._detect_log_level(str(ev.get("line", "")))
+            cache, cache_hours = self._get_msg_cache_for_level(level)
+            if cache is not None and cache_hours is not None:
+                cache.update_timestamp(
+                    ev["category"], ev["script"],
+                    str(ev["pattern"]), str(ev["line"])
+                )
 
         # Сброс буфера, повторный прогон не отправит дубли
         self._warning_events.clear()
@@ -1446,26 +1474,27 @@ class ProjectOrchestrator:
             self.send_push_heartbeat(is_fatal=True)
             sys.exit(1)
 
-        # Кэш WARNING-сообщений (cache_warning)
-        raw_cw = (self.config.get('settings_cache', {})
-                  .get('cache_warning', 'none'))
-        try:
-            raw_cw_str = (str(raw_cw).strip().lower()
-                          if not isinstance(raw_cw, str)
-                          else raw_cw.strip().lower())
+        # Кэши лог-сообщений по уровням (settings_cache.message_cache)
+        mc_cfg = (self.config.get('settings_cache', {})
+                  .get('message_cache', {}) or {})
+        for level in ('warning', 'error', 'critical', 'other'):
+            raw_val = mc_cfg.get(level, 'none')
+            try:
+                raw_str = (str(raw_val).strip().lower()
+                           if not isinstance(raw_val, str)
+                           else raw_val.strip().lower())
 
-            if raw_cw_str in ('none', '', 'false', 'off', '0'):
-                self.cache_warning_hours = None
-                self.warning_cache = None
-                logger.info("Кэш WARNING-сообщений отключён (cache_warning: none)")
-            else:
-                self.cache_warning_hours = float(raw_cw_str)
-                self.warning_cache = WarningCache(self.base_dir)
-                logger.info(f"Кэш WARNING-сообщений активен: {self.cache_warning_hours} ч")
-        except Exception as e:
-            logger.error(f"Ошибка инициализации кэша WARNING: {e}")
-            self.cache_warning_hours = None
-            self.warning_cache = None
+                if raw_str in ('none', '', 'false', 'off', '0'):
+                    self.msg_caches[level] = (None, None)
+                    logger.info(f"Кэш сообщений [{level}]: отключён")
+                else:
+                    hours = float(raw_str)
+                    cache = MessageCache(self.base_dir, f'cache_{level}')
+                    self.msg_caches[level] = (cache, hours)
+                    logger.info(f"Кэш сообщений [{level}]: {hours} ч")
+            except Exception as e:
+                logger.error(f"Ошибка инициализации кэша [{level}]: {e}")
+                self.msg_caches[level] = (None, None)
 
         # Режим проверки -> вывод информации
         if check_only:
