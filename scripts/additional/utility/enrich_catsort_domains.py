@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Скрипт фильтрации и гео насыщения YAML-файлов с доменами Catsort (filter-results-dns-catsort.yaml).
+Скрипт фильтрации YAML-файлов с доменами Catsort (filter-results-dns-catsort.yaml).
 Параметры задаются в блоке CONFIG.
 """
 
@@ -19,75 +19,104 @@ import maxminddb
 import dns.resolver
 import dns.exception
 
+# ========== ОПРЕДЕЛЕНИЕ КОРНЯ ПРОЕКТА И ПОДКЛЮЧЕНИЕ core/ ==========
+def _find_project_root(start: Path) -> Path:
+    """
+    Ищет корень проекта вверх по дереву по наличию
+    core/maintenance/config_manager.py.
+    """
+    for parent in [start, *start.parents]:
+        if (parent / 'core' / 'maintenance' / 'config_manager.py').exists():
+            return parent
+    raise RuntimeError(
+        f"Не удалось найти корень проекта (core/maintenance/config_manager.py) "
+        f"выше {start}"
+    )
+
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_PROJECT_ROOT = _find_project_root(_SCRIPT_PATH.parent)
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Модули core/
+## Определение конфигурации и параметров
+from core.maintenance.config_manager import get_config
 
 # =============================================================================
-# CONFIG — параметры скрипта
+# CONFIG — параметры скрипта (загружаются через core.maintenance.config_manager)
 # =============================================================================
+# Источник: configs/modules/enrich_catsort_domains.yaml (плоский, весь файл = конфиг).
+# Значения ниже — fallback-дефолты на случай отсутствия ключа в YAML.
 
-# Начальная дата отбора (включительно). Формат: 'YYYY-MM-DD' или 'none'.
-start_date: str = 'none'
+# Полный набор известных ключей — используется для валидации.
+_KNOWN_CFG_KEYS: frozenset[str] = frozenset({
+    'log_level',
+    'start_date', 'end_date', 'interval_date',
+    'category_inclusion', 'category_exclusion',
+    'domain_inclusion', 'domain_exclusion',
+    'country_inclusion', 'country_exclusion',
+    'path_to_yaml_catsort_domains',
+    'save_to_file',
+    'path_to_save_result',
+    'geo_checking', 'path_to_mmdb', 'path_to_schema_mmdb',
+    'geo_max_workers',
+    'domain_noise_threshold',
+    'dns_server',
+})
 
-# Конечная дата отбора (включительно). Формат: 'YYYY-MM-DD' или 'none'.
-end_date: str = 'none'
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+    stream=sys.stdout,
+)
 
-# Интервальная дата: отобрать записи за последние N дней от текущей даты.
-# Число (1, 2, 10, ...) или 'none'. Приоритетнее start_date/end_date.
-interval_date: Any = 1
+# --- Загрузка конфигурации ---
+_CFG: dict[str, Any] = get_config(script_name=_SCRIPT_PATH.stem)
 
-# Категории для включения. Список строк или 'none'.
-category_inclusion: Any = 'none'
+# --- Уровень логирования ---
+log_level: str = _CFG.get('log_level', 'INFO')
 
-# Категории для исключения. Список строк или 'none'.
-category_exclusion: Any = 'none'
+# --- Параметры отбора ---
+start_date: str = _CFG.get('start_date', '2026-11-16')
+end_date: str = _CFG.get('end_date', 'none')
+interval_date: Any = _CFG.get('interval_date', 'none')
 
-# Домены для включения в результат (даже если категория исключена в category_exclusion).
-# Список строк или 'none'.
-domain_inclusion: Any = 'none'
+category_inclusion: Any = _CFG.get('category_inclusion', 'none')
+category_exclusion: Any = _CFG.get('category_exclusion', ['ru', 'xn--p1ai', 'su'])
 
-# Домены для исключения из результата (даже если категория включена в category_inclusion).
-# Список строк или 'none'.
-domain_exclusion: Any = 'none'
+domain_inclusion: Any = _CFG.get('domain_inclusion', 'none')
+domain_exclusion: Any = _CFG.get('domain_exclusion', ['akamai.net'])
 
-# Страны (country_code) для включения в результат. Список строк или 'none'.
-# Применяется ПОСЛЕ GEO-обогащения (требует geo_checking=True).
-country_inclusion: Any = 'none'
+country_inclusion: Any = _CFG.get('country_inclusion', ['UZ'])
+country_exclusion: Any = _CFG.get('country_exclusion', 'none')
 
-# Страны (country_code) для исключения из результата. Список строк или 'none'.
-# Применяется ПОСЛЕ GEO-обогащения (требует geo_checking=True).
-country_exclusion: Any = 'none'
+# --- Пути и сохранение ---
+path_to_yaml_catsort_domains: Any = _CFG.get(
+    'path_to_yaml_catsort_domains',
+    ['raw-data/ExampleTLD/DNS/filter-results-dns-catsort.yaml'],
+)
+save_to_file: bool = _CFG.get('save_to_file', True)
+path_to_save_result: Any = _CFG.get('path_to_save_result', 'none')
 
-# Путь(и) до YAML-файлов с доменами. Список строк (или одна строка).
-path_to_yaml_catsort_domains: Any = [
-    # '/path/to/domains1/filter-results-dns-catsort.yaml',
-    # '/path/to/domains2/filter-results-dns-catsort.yaml',
-]
+# --- GEO ---
+geo_checking: bool = _CFG.get('geo_checking', True)
+path_to_mmdb: Any = _CFG.get('path_to_mmdb', 'raw-data/ExampleASN/ip-to-asn.mmdb')
+path_to_schema_mmdb: Any = _CFG.get(
+    'path_to_schema_mmdb', 'raw-data/ExampleASN/ip-to-asn.schema.json',
+)
+geo_max_workers: int = _CFG.get('geo_max_workers', 64)
 
-# Сохранять ли результат в файл (True/False).
-save_to_file: bool = False
-
-# --- GEO-проверка ---
-geo_checking: bool = False                                           #Включить/отключить геонасыщение доменов (True/False). Необходимо указать путь (path_to_mmdb) до MMDB файла (скачивается скриптом get_asn_mmdb.py)
-path_to_mmdb: Any = '/path/to/mmmdb/ip-to-asn.mmdb'                 # обязателен при geo_checking=True
-path_to_schema_mmdb: Any = '/path/to/mmmdb/ip-to-asn.schema.json'   # опционален (генерируется скриптом get_asn_mmdb.py)
-
-# Порог "шумности" домена: если количество субдоменов у домена
-# БОЛЬШЕ указанного значения — домен и все его субдомены
-# удаляются из конечного результата.
-# 0 — фильтрация отключена (по умолчанию).
-# Применяется ПОСЛЕ GEO-обогащения и фильтрации по стране.
-domain_noise_threshold: int = 0
-
-# DNS-сервер для резолва A-записей. Формат: 'IP' или 'IP:port'.
-# Примеры: '127.0.0.1', '127.0.0.1:7373', '1.1.1.1:53'.
-dns_server: str = '127.0.0.1'
+# --- Шумность и DNS ---
+domain_noise_threshold: int = _CFG.get('domain_noise_threshold', 7)
+dns_server: str = _CFG.get('dns_server', '127.0.0.1')
+# Заполняется в main() после валидации (см. resolve_geo_max_workers).
+resolved_geo_max_workers: int = geo_max_workers
 
 # =============================================================================
 # Константы
 # =============================================================================
-# Кол-во потоков для параллельного DNS-резолва.
-# По умолчанию: 16–64
-GEO_MAX_WORKERS = 32
-
 # Дефолтное соответствие standard_name -> source_field, если схема не задана.
 DEFAULT_FIELD_MAPPING: dict[str, str | list[str]] = {
     'country_code':   'country_code',
@@ -102,20 +131,43 @@ DEFAULT_FIELD_MAPPING: dict[str, str | list[str]] = {
 # =============================================================================
 # Логирование
 # =============================================================================
+LOG_FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
+DATE_FORMAT = '%Y-%m-%d %H:%M:%S'
 
-LOG_FORMAT = '%(asctime)s | %(levelname)-7s | %(message)s'
+LOG_FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
 DATE_FORMAT = '%Y-%m-%d %H:%M:%S'
 
 logger = logging.getLogger('filter_domains')
 
-
 def setup_logging() -> None:
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(logging.Formatter(LOG_FORMAT, DATE_FORMAT))
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
+   # Уровень из конфига; неизвестное значение -> INFO + warning.
+   level_raw = str(log_level).upper()
+   level = getattr(logging, level_raw, None)
+   if not isinstance(level, int):
+       print(
+           f"log_level: неизвестный уровень {log_level!r}, "
+           f"используется INFO.",
+           file=sys.stderr,
+       )
+       level = logging.INFO
 
+   formatter = logging.Formatter(LOG_FORMAT, DATE_FORMAT)
+
+   # Корневой логгер
+   root = logging.getLogger()
+   root.setLevel(level)
+   if not root.handlers:
+       root_handler = logging.StreamHandler(sys.stdout)
+       root_handler.setFormatter(formatter)
+       root.addHandler(root_handler)
+
+   # Логгер скрипта.
+   logger.setLevel(level)
+   if not logger.handlers:
+       handler = logging.StreamHandler(sys.stdout)
+       handler.setFormatter(formatter)
+       logger.addHandler(handler)
+   logger.propagate = False
 
 # =============================================================================
 # Парсинг и валидация базовых параметров
@@ -229,7 +281,12 @@ def resolve_paths() -> list[Path]:
     if not raw:
         logger.error("Параметр 'path_to_yaml_catsort_domains' пуст. Укажите хотя бы один путь.")
         sys.exit(1)
-    paths = [Path(p).expanduser().resolve() for p in raw]
+    paths: list[Path] = []
+    for p in raw:
+        path = Path(p).expanduser()
+        if not path.is_absolute():
+            path = _PROJECT_ROOT / path
+        paths.append(path.resolve())
     for p in paths:
         if not p.is_file():
             logger.error(f"Файл не найден: {p}")
@@ -255,7 +312,10 @@ def resolve_geo_config() -> tuple[Path | None, dict[str, str | list[str]] | None
     if path_to_mmdb == 'none':
         logger.error("Параметр 'path_to_mmdb' обязателен при geo_checking=True.")
         sys.exit(1)
-    mmdb_path = Path(str(path_to_mmdb)).expanduser().resolve()
+    mmdb_path = Path(str(path_to_mmdb)).expanduser()
+    if not mmdb_path.is_absolute():
+        mmdb_path = _PROJECT_ROOT / mmdb_path
+    mmdb_path = mmdb_path.resolve()
     if not mmdb_path.is_file():
         logger.error(f"Файл MMDB не найден: {mmdb_path}")
         sys.exit(1)
@@ -265,7 +325,10 @@ def resolve_geo_config() -> tuple[Path | None, dict[str, str | list[str]] | None
         logger.info("Схема MMDB не задана — используем дефолтное соответствие полей.")
         field_mapping = dict(DEFAULT_FIELD_MAPPING)
     else:
-        schema_path = Path(str(path_to_schema_mmdb)).expanduser().resolve()
+        schema_path = Path(str(path_to_schema_mmdb)).expanduser()
+        if not schema_path.is_absolute():
+            schema_path = _PROJECT_ROOT / schema_path
+        schema_path = schema_path.resolve()
         if not schema_path.is_file():
             logger.error(f"Файл схемы MMDB не найден: {schema_path}")
             sys.exit(1)
@@ -446,7 +509,7 @@ def enrich_with_geo(
     reader = maxminddb.open_database(str(mmdb_path))
     try:
         if unique_hosts:
-            with ThreadPoolExecutor(max_workers=GEO_MAX_WORKERS) as pool:
+            with ThreadPoolExecutor(max_workers=resolved_geo_max_workers) as pool:
                 futures = [pool.submit(_worker, h) for h in unique_hosts]
                 for fut in as_completed(futures):
                     host, info = fut.result()
@@ -915,13 +978,44 @@ def render_result(filtered_data: dict) -> str:
     )
 
 
-def save_result(yaml_text: str) -> Path:
-    """Сохраняет сериализованный YAML в файл"""
+def save_result(yaml_text: str, out_dir: Path) -> Path:
+    """Сохраняет сериализованный YAML в файл в каталоге out_dir."""
     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-    out_path = Path(__file__).resolve().parent / f"enriched_{ts}.yaml"
+    out_path = out_dir / f"enriched_{ts}.yaml"
     with out_path.open('w', encoding='utf-8') as f:
         f.write(yaml_text)
     return out_path
+
+def resolve_save_dir() -> Path:
+    """
+    Определяет каталог для сохранения отчётов.
+
+    - 'none' (или пусто) — рядом со скриптом (Path(__file__).parent).
+    - относительный путь — от корня проекта (_PROJECT_ROOT).
+    - абсолютный путь — как есть.
+
+    Каталог создаётся, если не существует.
+    """
+    raw = path_to_save_result
+    if raw == 'none' or raw is None or str(raw).strip() == '':
+        return Path(__file__).resolve().parent
+
+    out_dir = Path(str(raw)).expanduser()
+    if not out_dir.is_absolute():
+        out_dir = _PROJECT_ROOT / out_dir
+    out_dir = out_dir.resolve()
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        logger.error(f"Не удалось создать каталог для сохранения '{out_dir}': {e}")
+        sys.exit(1)
+
+    if not out_dir.is_dir():
+        logger.error(f"path_to_save_result: не каталог: {out_dir}")
+        sys.exit(1)
+
+    return out_dir
 
 def resolve_domain_noise_threshold() -> int:
     v = domain_noise_threshold
@@ -933,6 +1027,15 @@ def resolve_domain_noise_threshold() -> int:
         sys.exit(1)
     return v
 
+def resolve_geo_max_workers() -> int:
+    v = geo_max_workers
+    if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+        logger.error(
+            f"Параметр 'geo_max_workers': ожидается целое >= 1, "
+            f"получено {v!r}."
+        )
+        sys.exit(1)
+    return v
 # =============================================================================
 # main
 # =============================================================================
@@ -940,10 +1043,25 @@ def resolve_domain_noise_threshold() -> int:
 def main() -> None:
     setup_logging()
     _parse_dns_server(dns_server)
+    # --- Минимальная валидация конфигурации ---
+    if not _CFG:
+        logger.error(
+            "Конфигурация не найдена или пуста. "
+            "Проверьте configs/modules/enrich_catsort_domains.yaml"
+        )
+        sys.exit(1)
+
+    unknown_keys = sorted(set(_CFG) - _KNOWN_CFG_KEYS)
+    if unknown_keys:
+        logger.warning(
+            f"Конфигурация enrich_catsort_domains: "
+            f"неизвестные ключи проигнорированы: {unknown_keys}"
+        )
 
     script_name = Path(__file__).name
     logger.info("=" * 70)
     logger.info(f"Скрипт: {script_name}")
+    logger.info(f"log_level             = {log_level!r}")
     logger.info(f"dns_server            = {dns_server!r}")
     logger.info(f"start_date            = {start_date!r}")
     logger.info(f"end_date              = {end_date!r}")
@@ -954,6 +1072,8 @@ def main() -> None:
     logger.info(f"domain_exclusion      = {domain_exclusion!r}")
     logger.info(f"country_inclusion     = {country_inclusion!r}")
     logger.info(f"country_exclusion     = {country_exclusion!r}")
+    logger.info(f"path_to_save_result   = {path_to_save_result!r}")
+    logger.info(f"geo_max_workers       = {geo_max_workers!r}")
     logger.info(f"domain_noise_threshold = {domain_noise_threshold!r}")
     logger.info(f"path_to_yaml...       = {path_to_yaml_catsort_domains!r}")
     logger.info(f"save_to_file          = {save_to_file!r}")
@@ -963,6 +1083,7 @@ def main() -> None:
     logger.info("=" * 70)
 
     # Валидация базовых параметров
+    global resolved_geo_max_workers
     from_date, to_date = resolve_date_range()
     inc_cats, exc_cats = resolve_categories()
     inc_doms, exc_doms = resolve_domains()
@@ -970,6 +1091,8 @@ def main() -> None:
     paths = resolve_paths()
     mmdb_path, field_mapping = resolve_geo_config()
     noise_threshold = resolve_domain_noise_threshold()
+    resolved_geo_max_workers = resolve_geo_max_workers()
+    save_dir = resolve_save_dir()
 
     if from_date or to_date:
         logger.info(f"Диапазон дат: {from_date or '...'} .. {to_date or '...'} (включительно)")
@@ -1129,12 +1252,13 @@ def main() -> None:
         logger.info("=" * 70)
 
     if save_to_file:
+        save_dir = resolve_save_dir()
         if not yaml_text:
             yaml_text = yaml.safe_dump(
                 filtered_data, allow_unicode=True, sort_keys=False,
                 default_flow_style=False,
             )
-        out_path = save_result(yaml_text)
+        out_path = save_result(yaml_text, save_dir)
         logger.info(f"Результат сохранён: {out_path}")
     else:
         logger.info("save_to_file=False — файл не сохранён.")
@@ -1145,4 +1269,3 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         logger.warning("Прервано пользователем.")
         sys.exit(130)
-  
