@@ -1,0 +1,66 @@
+# Модульный файл конфигурации скрипта ip_comparator.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+# --- Логирование ---
+log_level: INFO                    # DEBUG | INFO | WARNING | ERROR | CRITICAL
+
+# --- Параметры отбора ---
+# Фиксированная дата
+start_date: '2026-11-30'           # Начальная дата отбора (формат 'YYYY-MM-DD' или 'none')
+end_date: 'none'                   # Конечная дата отбора (формат 'YYYY-MM-DD' или 'none')
+# Интервальная дата
+interval_date: 'none'              # Интервалл даты для отбора (формат целое число > 0 или 'none' (приоритетнее start/end))
+
+# Категории для включения в результат
+category_inclusion: 'none'         # список строк или 'none'
+# Категрии для исключения из результата
+category_exclusion:                # список строк или 'none'
+  - ru
+  - net
+  - com
+
+# Домены для включения в результат
+domain_inclusion: 'none'           # список строк или 'none'
+# Домены для исключения из результата
+domain_exclusion:
+  - yandex.ru
+  - google.com
+
+# Применяется после GEO (пар. geo_checking)
+# Список стран для включения в результат
+country_inclusion: # список строк или 'none'
+  - AZ
+  - KZ
+
+# Список стран для исключения из результата
+country_exclusion: 'none'
+
+# --- Пути (относительные резолвятся от корня проекта) ---
+# Catsort YAML файлы для отбора доменов и категорий
+# (пар. category_inclusion, category_exclusion, domain_inclusion, domain_exclusion, country_inclusion, country_exclusion)
+path_to_yaml_catsort_domains:
+  - raw-data/ExampleTLD/DNS/filter-results-dns-catsort.yaml
+
+# Включить сохранение итогово отчёта в файл
+save_to_file: true
+# Путь сохранения итогового результата
+path_to_save_result: raw-data/ExampleTLD
+
+# --- GEO-проверка - насыщение отрезолвенных доменов ---
+# Включить ГЕО-насыщенние доменов
+geo_checking: true
+# Путь до MMDB базы (поддерживаются IPlocate, IPInfo)
+path_to_mmdb: raw-data/ExamplePath/ip-to-asn.mmdb
+# Путь до схемы маппинга базы
+path_to_schema_mmdb: raw-data/ExamplePath/ip-to-asn.schema.json
+# Количество потоков для насыщения (влияет на нагрузку DNS сервера)
+geo_max_workers: 32
+
+# --- Шумность и DNS ---
+# Исключение домена из результата если количество субдоменов превышает значение порога
+domain_noise_threshold: 7          # 0 — фильтрация отключена
+
+# DNS для резолвинга (пар. geo_checking)
+dns_server: '127.0.0.1'            # 'IP' или 'IP:port'

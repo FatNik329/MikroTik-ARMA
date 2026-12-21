@@ -27,6 +27,3 @@ thread_pool_size: 16
 
 # Рекурсивный поиск TXT в директориях
 recursive: true
-
-# Включение многопоточности для чтения
-use_threading: true

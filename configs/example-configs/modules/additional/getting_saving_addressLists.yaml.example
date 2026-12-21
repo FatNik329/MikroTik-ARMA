@@ -1,3 +1,11 @@
+# Модульный файл конфигурации скрипта getting_saving_addressLists.py
+# Более приоритетный, чем общий файл конфигурации configs/config.yaml
+# Рабочая конфигурация хранится в configs/modules/*.yaml
+# ===================================================================
+
+# Уровень логирования скрипта (DEBUG, INFO, WARNING, ERROR)
+log_level: INFO
+
 # Учётные данные по умолчанию
 default_username: MyUsername
 default_password: MyPasswordUser
@@ -22,7 +30,6 @@ special_credentials:
 devices:
   - 192.168.1.1
   - 192.168.2.2
-  - ...
 
 # Имя выгружаемых AddressLists
 address_lists:

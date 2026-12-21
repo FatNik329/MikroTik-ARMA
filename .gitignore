@@ -18,10 +18,11 @@ configs/config.yaml
 configs/address_lists.yaml
 run.*
 tree.*
-release.*
+latest.json
 MikroTik-ARMA-*.tar.gz
 checksums.sha256
 *.tmp
 *.py.new
 *.py.new.tmp
 *.part
+release.py

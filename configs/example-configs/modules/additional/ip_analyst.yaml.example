@@ -3,7 +3,7 @@
 # Пример, рабочая конфигурация хранится в configs/modules/*.yaml
 # ===================================================================
 
-ExampleScripts1: # <- 1-й пример конфигурации скрипта-клиента из scripts/additional/ip_analyst/
+ExampleScript1: # <- 1-й пример конфигурации скрипта-клиента из scripts/additional/ip_analyst/
   ip_list_dir:                                                 # Входные данные для отбора и фильтрации (поддерживает TXT, JSON, YAML)
     - 'raw-data/ExampleList1/DNS/'
     - 'raw-data/ExampleList2/DNS/'
@@ -22,5 +22,5 @@ ExampleScripts1: # <- 1-й пример конфигурации скрипта-
   prefix_size: 24                                              # Размер префикса агрегации. Поддерживает от /16 до /32, по умолчанию /24.
   exclude_non_aggregated_ips: false                            # True/False - включить исключение одиночных IP
 
-ExampleScripts2: # <- 2-й пример конфигурации скрипта-клиента из scripts/additional/ip_analyst/
-  #... Описание параметров ExampleScripts2
+#ExampleScript2: # <- 2-й пример конфигурации скрипта-клиента из scripts/additional/ip_analyst/
+  #... Описание параметров ExampleScript2

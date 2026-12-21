@@ -72,4 +72,50 @@ structure:
         action: never
         description: "Project orchestrator launch script"
 
-  removed: []
+  removed:
+    - scripts/remove_man.py
+    - scripts/additional/test_remove.py
+
+configs:
+  dynamic_root:
+    - configs/modules/additional/ip_analyst.yaml
+    - configs/modules/additional/filter_results_dns.yaml
+    - configs/modules/additional/json_to_txt.yaml
+    - configs/modules/additional/yaml_to_txt.yaml
+  dynamic_keys:
+    scripts:
+      converter_addressLists:
+        - list_name
+        - skip_ips
+      dns_fwd:
+        - resolver.dns_servers
+      fetch_as_prefixes:
+        - path_save_asn_txt
+      backup_Mikrotik:
+        - special_credentials
+        - devices
+      gen_filter_forwarding:
+        - default_dns_servers
+        - dns_overrides
+        - specific_category
+        - specific_domain
+      getting_saving_addressLists:
+        - special_credentials
+        - devices
+        - address_lists
+      get_asn_mmdb:
+        - SERVICES
+        - DEBUG_TEST_IPS
+      get_IP_Connections:
+        - special_credentials
+        - devices
+      lm_sensors:
+        - special_credentials
+        - devices
+      bgp_announce_routes:
+        - path_list_announce
+        - group_attributes
+    security:
+      - path: security/mikrotik.yaml
+        keys:
+          - devices

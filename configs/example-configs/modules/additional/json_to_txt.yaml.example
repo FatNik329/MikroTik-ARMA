@@ -11,5 +11,5 @@ ExampleScript1: # <- 1-й пример конфигурационного фай
   recursive_search: false                                      # Рекурсивная обработка директорий
   type_generation: 'recreation' # Тип генерации: recreation - полностью пересоздаёт TXT файлы /additive - режим дозаписывания, без полного затирания TXT
 
-ExampleScript2: # <- 2-й пример конфигурационного файла скрипта-клиента из scripts/additional/json_to_txt/
+#ExampleScript2: # <- 2-й пример конфигурационного файла скрипта-клиента из scripts/additional/json_to_txt/
   #...
