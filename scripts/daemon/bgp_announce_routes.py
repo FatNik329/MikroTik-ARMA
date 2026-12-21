@@ -132,7 +132,7 @@ script_name = Path(__file__).stem
 log_filename = f"{script_name}.log"
 cache_filename = f"{script_name}_cache.json"
 
-# Временное логирование в stderr, чтобы не потерять сообщения config_manager
+# Временное логирование в stderr
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -205,9 +205,9 @@ console_logger = logging.getLogger('console')
 console_logger.addHandler(logging.StreamHandler(sys.stderr))
 console_logger.setLevel(logging.INFO)
 
-# ---------------------
+# =====================
 # Глобальное переменные
-# ---------------------
+# =====================
 script_state = None
 monitoring_core = None
 running = True
@@ -1654,3 +1654,4 @@ def graceful_shutdown():
 # ===========
 if __name__ == "__main__":
     main()
+

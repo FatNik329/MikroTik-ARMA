@@ -115,6 +115,14 @@ configs:
       bgp_announce_routes:
         - path_list_announce
         - group_attributes
+      enrich_catsort_domains:
+        - category_inclusion
+        - category_exclusion
+        - domain_inclusion
+        - domain_exclusion
+        - country_inclusion
+        - country_exclusion
+        - path_to_yaml_catsort_domains
     security:
       - path: security/mikrotik.yaml
         keys:

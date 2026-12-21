@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 Скрипт-демон DNS Logs Collector
 Собирает логи DNS сервисов из named pipe и сохраняет в JSONL с ротацией по времени

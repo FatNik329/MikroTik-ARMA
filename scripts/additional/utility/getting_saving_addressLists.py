@@ -7,7 +7,7 @@
 - Выгружает записи из адрес-листов с фильтрацией по типу (домены/IP)
 
 Конфигурация вынесена в YAML и загружается через core/maintenance/config_manager:
-    configs/modules/get_asn_prefixes.yaml — параметры скрипта (высший приоритет)
+    configs/modules/getting_saving_addressLists.yaml — параметры скрипта (высший приоритет)
     configs/config.yaml                    — глобальный конфиг (низший приоритет)
 """
 
