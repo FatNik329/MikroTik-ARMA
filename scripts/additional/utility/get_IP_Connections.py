@@ -88,6 +88,98 @@ logging.basicConfig(
 )
 
 # ===== ЗАГРУЗКА КОНФИГУРАЦИИ =====
+def _parse_bool(value: Any, default: bool) -> bool:
+    """Нормализует значение из YAML/JSON в bool.
+
+    Поддерживает: bool, str ('true'/'false'/'yes'/'no'/'1'/'0'/'on'/'off'),
+    int (0/1). При нераспознанном значении возвращает default и логирует
+    предупреждение.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "yes", "1", "on"):
+            return True
+        if normalized in ("false", "no", "0", "off"):
+            return False
+    logging.warning(
+        f"Нераспознанное значение для SSL: {value!r}, используется default={default}"
+    )
+    return default
+
+def _normalize_special_credentials(
+    raw: Any, default_ssl: bool, default_port: int, default_ssl_port: int
+) -> Dict[str, list]:
+    """Валидирует и нормализует SPECIAL_CREDENTIALS из конфига.
+
+    Ожидаемый формат: { "IP": [username, password, (ssl), (port)] }.
+    Возвращает словарь с каноническими типами:
+      [str username, str password, bool ssl, int port]
+    Некорректные записи пропускаются с логированием.
+    """
+    if not raw:
+        return {}
+
+    if not isinstance(raw, dict):
+        logging.error(
+            f"SPECIAL_CREDENTIALS должен быть словарём, получено {type(raw).__name__}. "
+            f"Индивидуальные учётные данные игнорируются."
+        )
+        return {}
+
+    normalized: Dict[str, list] = {}
+
+    for device_ip, creds in raw.items():
+        if not isinstance(creds, (list, tuple)):
+            logging.error(
+                f"SPECIAL_CREDENTIALS[{device_ip!r}]: ожидается список "
+                f"[username, password, (ssl), (port)], получено {type(creds).__name__}. "
+                f"Запись пропущена."
+            )
+            continue
+
+        if len(creds) < 2:
+            logging.error(
+                f"SPECIAL_CREDENTIALS[{device_ip!r}]: недостаточно элементов "
+                f"(нужно минимум 2: username, password), получено {len(creds)}. "
+                f"Запись пропущена."
+            )
+            continue
+
+        username, password = creds[0], creds[1]
+        if not isinstance(username, str) or not isinstance(password, str):
+            logging.error(
+                f"SPECIAL_CREDENTIALS[{device_ip!r}]: username/password должны быть "
+                f"строками, получено {type(username).__name__}/{type(password).__name__}. "
+                f"Запись пропущена."
+            )
+            continue
+
+        ssl_flag = default_ssl
+        if len(creds) > 2:
+            ssl_flag = _parse_bool(creds[2], default=default_ssl)
+
+        port = default_ssl_port if ssl_flag else default_port
+        if len(creds) > 3:
+            try:
+                port = int(creds[3])
+            except (ValueError, TypeError):
+                logging.warning(
+                    f"SPECIAL_CREDENTIALS[{device_ip!r}]: некорректный порт "
+                    f"{creds[3]!r}, используется порт по умолчанию: {port}"
+                )
+
+        normalized[device_ip] = [username, password, ssl_flag, port]
+
+    if normalized:
+        logging.info(
+            f"Нормализовано индивидуальных учётных данных: {len(normalized)}"
+        )
+    return normalized
+
 _config = get_config(script_name)
 
 DEFAULT_USERNAME = _config.get('default_username', DEFAULT_USERNAME)
@@ -97,7 +189,12 @@ API_SSL_PORT = _config.get('api_ssl_port', API_SSL_PORT)
 SSL = _config.get('ssl', SSL)
 CLEANUP_DAYS = _config.get('cleanup_days', CLEANUP_DAYS)
 
-SPECIAL_CREDENTIALS = _config.get('special_credentials', SPECIAL_CREDENTIALS) or {}
+SPECIAL_CREDENTIALS = _normalize_special_credentials(
+    _config.get('special_credentials', SPECIAL_CREDENTIALS),
+    default_ssl=SSL,
+    default_port=API_PORT,
+    default_ssl_port=API_SSL_PORT,
+)
 DEVICES = _config.get('devices', DEVICES) or []
 
 ASN_FILTER = _config.get('asn_filter', ASN_FILTER)
@@ -110,31 +207,15 @@ CONN_MARK = _config.get('conn_mark', CONN_MARK)
 
 # ===== КОД СКРИПТА =====
 def get_device_credentials(device_ip: str) -> tuple[str, str, bool, int]:
-    """Получает учетные данные для конкретного устройства."""
+    """Получает учетные данные для конкретного устройства.
+    """
     if device_ip in SPECIAL_CREDENTIALS:
-        creds = SPECIAL_CREDENTIALS[device_ip]
-        username = creds[0]
-        password = creds[1]
+        username, password, ssl_flag, port = SPECIAL_CREDENTIALS[device_ip]
+        return username, password, ssl_flag, port
 
-        # Определение SSL (по умолчанию использует глобальное значение)
-        ssl_flag = SSL
-        if len(creds) > 2:
-            ssl_flag = creds[2].lower() == "true"
-
-        # Определение порта (по умолчанию использует глобальный)
-        port = API_SSL_PORT if ssl_flag else API_PORT
-        if len(creds) > 3:
-            try:
-                port = int(creds[3])
-            except ValueError:
-                logging.warning(f"Устройство {device_ip} недоступно по порту, пробуем порт по умолчанию: {port}")
-    else:
-        username = DEFAULT_USERNAME
-        password = DEFAULT_PASSWORD
-        ssl_flag = SSL
-        port = API_SSL_PORT if ssl_flag else API_PORT
-
-    return username, password, ssl_flag, port
+    ssl_flag = SSL
+    port = API_SSL_PORT if ssl_flag else API_PORT
+    return DEFAULT_USERNAME, DEFAULT_PASSWORD, ssl_flag, port
 
 def create_ssl_context() -> ssl.SSLContext:
     """Создает SSL контекст с отключенной проверкой сертификата."""
@@ -292,6 +373,21 @@ def get_connections(api, src_address: str, dst_address: str, conn_mark: str, as_
     except Exception as e:
         logging.error(f"Ошибка при получении соединений: {e}", exc_info=True)
         return []
+
+def resolve_extract_filter_type(src_address: str, dst_address: str) -> str:
+    """Определяет, какие адреса извлекать из соединений: 'src' или 'dst'.
+
+    Правило:
+      - задан только SRC (не 'ALL')  -> 'src'
+      - задан DST или оба заданы     -> 'dst'
+      - оба 'ALL'                    -> 'dst' (поведение по умолчанию)
+    """
+    src_set = src_address != 'ALL'
+    dst_set = dst_address != 'ALL'
+
+    if src_set and not dst_set:
+        return 'src'
+    return 'dst'
 
 def extract_addresses(connections: List[Dict[str, Any]], filter_type: str = 'dst') -> Set[str]:
     """Извлекает уникальные IPv4 адреса из списка соединений."""
@@ -515,7 +611,7 @@ def generate_filename(host: str, src_address: str, dst_address: str, conn_mark: 
     filename = f"{host_clean}:{src_clean}:{dst_clean}:{mark_clean}.txt"
     return filename
 
-def save_results(addresses: Set[str], output_dir: str, filename: str):
+def save_results(addresses: Set[str], output_dir: str, filename: str, device_ip: Optional[str] = None):
     """Сохраняет результаты в JSON файл с атомарной записью."""
     try:
         os.makedirs(output_dir, exist_ok=True)
@@ -548,13 +644,17 @@ def save_results(addresses: Set[str], output_dir: str, filename: str):
 
         # Создание новых структур
         if existing_data is None:
-            existing_data = create_new_data_structure()
+            existing_data = create_new_data_structure(device_ip=device_ip)
 
         # Очистка устаревших записей
         if CLEANUP_DAYS > 0:
             existing_data = cleanup_old_addresses(existing_data, CLEANUP_DAYS)
 
         current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+        # Обновление source_device (актуализация для существующих файлов)
+        if device_ip is not None:
+            existing_data['metadata']['source_device'] = device_ip
 
         # Обновление адресов
         for addr in addresses:
@@ -601,8 +701,12 @@ def save_results(addresses: Set[str], output_dir: str, filename: str):
     except Exception as e:
         logging.error(f"Ошибка при сохранении результатов: {e}", exc_info=True)
 
-def create_new_data_structure() -> Dict[str, Any]:
-    """Создает структуру данных для JSON файла."""
+def create_new_data_structure(device_ip: Optional[str] = None) -> Dict[str, Any]:
+    """Создает структуру данных для JSON файла.
+
+    device_ip — устройство, для которого создаётся файл.
+    Если None, в source_device будет пустая строка (для обратной совместимости).
+    """
     current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
     return {
@@ -610,7 +714,7 @@ def create_new_data_structure() -> Dict[str, Any]:
             "created": current_time,
             "last_updated": current_time,
             "total_addresses": 0,
-            "source_device": DEVICES,
+            "source_device": device_ip if device_ip is not None else "",
             "filters_applied": {
                 "src_address": SRC_ADDRESS,
                 "dst_address": DST_ADDRESS,
@@ -667,17 +771,18 @@ def process_single_device(device_ip: str) -> bool:
     """Обрабатывает одно устройство."""
     logging.info(f"\n--- Обработка устройства {device_ip} ---")
 
-    # Получение учетных данных для устройства
-    username, password, ssl_flag, port = get_device_credentials(device_ip)
-
-    # Подключение к устройству
-    pool = connect_to_mikrotik(device_ip, username, password, port, ssl_flag)
-
-    if not pool:
-        logging.debug(f"Не удалось подключиться к устройству {device_ip}")
-        return False
-
+    pool = None
     try:
+        # Получение учетных данных для устройства
+        username, password, ssl_flag, port = get_device_credentials(device_ip)
+
+        # Подключение к устройству
+        pool = connect_to_mikrotik(device_ip, username, password, port, ssl_flag)
+
+        if not pool:
+            logging.debug(f"Не удалось подключиться к устройству {device_ip}")
+            return False
+
         api = pool.get_api()
 
         # Вывод всех connection-mark на устройстве
@@ -699,12 +804,9 @@ def process_single_device(device_ip: str) -> bool:
             return True
 
         # Определение типа адресов для извлечения
-        if SRC_ADDRESS != 'ALL' and SRC_ADDRESS.startswith(':'):
-            extracted_addresses = extract_addresses(connections, filter_type='src')
-        elif DST_ADDRESS != 'ALL' and DST_ADDRESS.startswith(':'):
-            extracted_addresses = extract_addresses(connections, filter_type='dst')
-        else:
-            extracted_addresses = extract_addresses(connections, filter_type='dst')
+        filter_type = resolve_extract_filter_type(SRC_ADDRESS, DST_ADDRESS)
+        logging.info(f"Тип извлекаемых адресов: {filter_type}")
+        extracted_addresses = extract_addresses(connections, filter_type=filter_type)
 
         if not extracted_addresses:
             logging.warning(f"Не найдено IPv4 адресов на устройстве {device_ip}")
@@ -744,13 +846,12 @@ def process_single_device(device_ip: str) -> bool:
 
         # Генерация имени выходного файла и сохранение
         filename = generate_filename(device_ip, SRC_ADDRESS, DST_ADDRESS, CONN_MARK)
-        save_results(final_addresses, OUTPUT_DIR, filename)
+        save_results(final_addresses, OUTPUT_DIR, filename, device_ip=device_ip)
 
         logging.info(f"Обработка устройства {device_ip} завершена. Сохранено {len(final_addresses)} адресов")
         return True
 
     except RouterOsApiCommunicationError as e:
-        # Дополнительная обработка ошибок API во время работы
         error_msg = str(e)
         if "invalid user name or password" in error_msg:
             logging.error(f"Ошибка авторизации на устройстве {device_ip} во время выполнения команды. Проверьте учётные данные.")
@@ -761,6 +862,7 @@ def process_single_device(device_ip: str) -> bool:
     except Exception as e:
         logging.error(f"Ошибка при обработке устройства {device_ip}: {e}", exc_info=True)
         return False
+
     finally:
         if pool:
             try:
@@ -778,9 +880,16 @@ def main():
     failed_count = 0
 
     for device_ip in DEVICES:
-        if process_single_device(device_ip):
-            success_count += 1
-        else:
+        try:
+            if process_single_device(device_ip):
+                success_count += 1
+            else:
+                failed_count += 1
+        except Exception as e:
+            logging.error(
+                f"Необработанное исключение при обработке устройства {device_ip}: {e}",
+                exc_info=True,
+            )
             failed_count += 1
 
     logging.info(f"\n=== Итоги обработки ===")
