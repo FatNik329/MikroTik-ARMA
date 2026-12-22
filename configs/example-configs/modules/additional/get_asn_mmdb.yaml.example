@@ -14,7 +14,7 @@ SERVICES:
   iplocate.io:
     urls:
       - "https://www.iplocate.io/download/ip-to-asn.mmdb?apikey=<YOUR_API_KEY>"
-      - "https://github.com/iplocate/ip-address-databases/blob/main/ip-to-asn/ip-to-asn.mmdb"
+      - "https://github.com/iplocate/ip-address-databases/raw/refs/heads/main/ip-to-asn/ip-to-asn.mmdb?download="
     field_mapping: {}
 
   ipinfo.io:

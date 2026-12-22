@@ -26,3 +26,5 @@ checksums.sha256
 *.py.new.tmp
 *.part
 release.py
+update_project.py
+check_configs.py
