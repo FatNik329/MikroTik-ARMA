@@ -26,7 +26,6 @@ structure:
       - match: setup.sh
         action: overwrite
         description: "Project deployment script"
-
   template_clients:
     dir:
       - match: scripts/additional/filter_results_dns/filter_results_dns*.py
@@ -45,7 +44,6 @@ structure:
         template: scripts/additional/yaml_to_txt/yaml_to_txt-ExampleScript.py.example
         action: overwrite_if_template_match
         description: "A group of scripts - yaml_to_txt"
-
   user_owned:
     dir:
       - match: raw-data/**
@@ -66,15 +64,19 @@ structure:
       - match: cache/**
         action: ignore
         description: "Cache data"
-
     files:
       - match: run.sh
         action: never
         description: "Project orchestrator launch script"
-
   removed:
-    - scripts/remove_man.py
-    - scripts/additional/test_remove.py
+    - scripts/helper/getting_saving_addressLists-ExampleDevice.py
+    - scripts/additional/filter_results_dns/filter_results_dns-ExampleScript.py
+    - scripts/additional/ip_analyst/ip_analyst-ExampleScript.py
+    - scripts/additional/json_to_txt/json_to_txt-ExampleList.py
+    - scripts/additional/yaml_to_txt/yaml_to_txt-ExampleList.py
+    - scripts/additional/utility/backup_Mikrotik-ALL.py
+    - scripts/additional/utility/get_IP_Connections-ALL-Example.py
+    - scripts/additional/utility/lm_sensors-server.py
 
 configs:
   dynamic_root:
