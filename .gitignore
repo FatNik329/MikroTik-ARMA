@@ -27,4 +27,3 @@ checksums.sha256
 *.part
 release.py
 update_project.py
-check_configs.py
