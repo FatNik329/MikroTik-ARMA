@@ -137,6 +137,11 @@ for f in configs/example-configs/security/*.yaml.example; do
     copy_example "$f" "security/$(basename "$f" .example)"
 done
 
+# AddressList file
+for f in configs/example-configs/address_lists.yaml.example; do
+    copy_example "$f" "configs/$(basename "$f" .example)"
+done
+
 echo "✅ Конфигурация скопирована"
 
 # =================================================================
@@ -165,7 +170,7 @@ echo "📕 Более подробно Wiki проекта: https://github.com/F
 echo "ℹ️ Для активации виртуального окружения ввести команду из директории проекта: source env/bin/activate"
 echo "ℹ️ Запускать скрипты необходимо из корневой директории проекта (пример): python scripts/<name_group>/example.py"
 echo ""
-echo "🗑  Если проект неактуален, для удаления (Python при этом останется):"
+echo "🗑  Если проект неактуален, для удаления :"
 echo "   1. Деактивировать виртуальное окружение, если оно активно: deactivate"
 echo "   2. Удалить директорию проекта целиком: rm -rf /path/to/MikroTik-ARMA"
 echo "   ℹ️  Пакеты, установленные в виртуальное окружение (env/), находятся внутри директории"

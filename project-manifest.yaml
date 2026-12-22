@@ -127,3 +127,5 @@ configs:
       - path: security/mikrotik.yaml
         keys:
           - devices
+  exclude_examples:
+    - address_lists.yaml.example
