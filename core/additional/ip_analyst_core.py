@@ -13,6 +13,7 @@ from pathlib import Path
 from collections import defaultdict
 from typing import List, Dict, Set, Optional, Tuple, Any
 from datetime import datetime, timedelta
+from functools import lru_cache
 
 def validate_file_path(file_path: str, file_description: str) -> str:
     """Проверяет существование файла и возвращает абсолютный путь"""
@@ -22,20 +23,49 @@ def validate_file_path(file_path: str, file_description: str) -> str:
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"{file_description} не найден: {file_path}")
 
+    if not os.path.isfile(file_path):
+        raise IsADirectoryError(f"{file_description} не является файлом: {file_path}")
+
     return file_path
 
 def validate_directory(dir_path: str, dir_description: str, logger=None) -> str:
-    """Проверяет существование директории и возвращает абсолютный путь"""
+    """Проверяет существование директории, при необходимости создаёт её и возвращает абсолютный путь"""
     if logger is None:
         logger = logging.getLogger(__name__)
 
     if not os.path.isabs(dir_path):
         dir_path = os.path.abspath(dir_path)
 
-    elif not os.path.isdir(dir_path):
+    if os.path.exists(dir_path) and not os.path.isdir(dir_path):
         raise NotADirectoryError(f"{dir_description} не является директорией: {dir_path}")
 
+    if not os.path.exists(dir_path):
+        os.makedirs(dir_path, exist_ok=True)
+        logger.info(f"{dir_description} создана: {dir_path}")
+
     return dir_path
+
+@lru_cache(maxsize=None)
+def is_bogon_ip(ip_str: str) -> bool:
+    """Проверяет, является ли IP приватным/служебным (BOGON). Кэшируется."""
+    try:
+        ip = ipaddress.IPv4Address(ip_str)
+        return (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved)
+    except Exception:
+        return True
+
+@lru_cache(maxsize=4096)
+def _parse_last_seen(s: str) -> Optional[datetime]:
+    """
+    Парсит строку даты формата '%Y-%m-%d %H:%M:%S' в datetime.
+    Кэшируется: даты в JSON/YAML часто повторяются.
+    Возвращает None при ошибке парсинга.
+    """
+    try:
+        return datetime.strptime(s, '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return None
 
 def load_ip_lists_from_paths(paths_input, days_threshold=None, logger=None) -> Tuple[str, Set[str]]:
     """
@@ -99,11 +129,11 @@ def load_ip_lists_from_paths(paths_input, days_threshold=None, logger=None) -> T
                     for ip, ip_data in addresses.items():
                         last_seen_str = ip_data.get('last_seen')
                         if last_seen_str:
-                            try:
-                                last_seen_date = datetime.strptime(last_seen_str, '%Y-%m-%d %H:%M:%S')
-                                if last_seen_date >= threshold_date:
-                                    filtered_ips.add(ip)
-                            except ValueError:
+                            last_seen_date = _parse_last_seen(last_seen_str)
+                            if last_seen_date is None:
+                                # Ошибка парсинга
+                                filtered_ips.add(ip)
+                            elif last_seen_date >= threshold_date:
                                 filtered_ips.add(ip)
                         else:
                             filtered_ips.add(ip)
@@ -136,16 +166,17 @@ def load_ip_lists_from_paths(paths_input, days_threshold=None, logger=None) -> T
                                 filtered_ips = set()
                                 for ip, last_seen_str in historical_ips.items():
                                     if last_seen_str:
-                                        try:
-                                            last_seen_date = datetime.strptime(last_seen_str, '%Y-%m-%d %H:%M:%S')
-                                            if last_seen_date >= threshold_date:
-                                                filtered_ips.add(ip)
-                                        except ValueError:
+                                        last_seen_date = _parse_last_seen(last_seen_str)
+                                        if last_seen_date is None:
+                                            # Ошибка парсинга
+                                            filtered_ips.add(ip)
+                                        elif last_seen_date >= threshold_date:
                                             filtered_ips.add(ip)
                                     else:
                                         filtered_ips.add(ip)
 
                                 all_historical_ips.update(filtered_ips)
+
                             else:
                                 ips_from_yaml = set(historical_ips.keys())
                                 all_historical_ips.update(ips_from_yaml)
@@ -420,13 +451,33 @@ def process_ips_with_mmdb(
 
     return dict(asn_group_map), no_asn_ips, dict(asn_counter_all)
 
+def build_asn_index(
+    asn_group_map: Dict[Tuple[str, str, str], Dict[str, Any]]
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Строит индекс asn -> {org, country, prefix_count, total_ips_in_map}
+    за один проход по asn_group_map. Заменяет повторные линейные поиски.
+    """
+    index: Dict[str, Dict[str, Any]] = {}
+    for (asn, org, country), data in asn_group_map.items():
+        index[asn] = {
+            'org': org,
+            'country': country,
+            'prefix_count': len(data['prefixes']),
+            'total_ips_in_map': data['total_ips'],
+        }
+    return index
+
 def get_asn_info_from_map(
     asn: str,
     asn_group_map: Dict[Tuple[str, str, str], Dict[str, Any]]
 ) -> Tuple[str, str]:
     """
-    Находит организацию и страну для ASN в asn_group_map
-    Возвращает (org, country) или ("Unknown", "XX") если не найдено
+    Находит организацию и страну для ASN в asn_group_map.
+    Возвращает (org, country) или ("Unknown", "XX") если не найдено.
+
+    Примечание: для массовых вызовов использовать build_asn_index() —
+    эта функция выполняет линейный поиск O(N).
     """
     for (map_asn, org, country), _ in asn_group_map.items():
         if map_asn == asn:
@@ -448,14 +499,6 @@ def generate_rsc_content_mmdb(
     lines = ['/ip firewall address-list']
     threshold = prefix_threshold
 
-    # Функция для проверки приватных адресов (BOGON)
-    def is_private_ip(ip_str: str) -> bool:
-        try:
-            ip = ipaddress.IPv4Address(ip_str)
-            return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved
-        except:
-            return True
-
     private_ip_count_total = 0
     filtered_asn_count = 0
     excluded_ips_count = 0  # Для подсчета исключенных IP
@@ -472,7 +515,7 @@ def generate_rsc_content_mmdb(
         comment_base = f"{asn}:{org}:{country}"
 
         for prefix, ips in data['prefixes'].items():
-            public_ips = [ip for ip in ips if not is_private_ip(ip)]
+            public_ips = [ip for ip in ips if not is_bogon_ip(ip)]
 
             if not public_ips:
                 private_ip_count_total += len(ips)
@@ -502,14 +545,14 @@ def generate_rsc_content_mmdb(
     private_ip_count_no_asn = 0
     if not exclude_non_aggregated_ips:
         for ip in no_asn_ips:
-            if not is_private_ip(ip):
+            if not is_bogon_ip(ip):
                 lines.append(f'add address={ip} list={list_name}')
             else:
                 private_ip_count_no_asn += 1
     else:
         # При исключении - подсчитывает приватные
         for ip in no_asn_ips:
-            if is_private_ip(ip):
+            if is_bogon_ip(ip):
                 private_ip_count_no_asn += 1
         excluded_ips_count += (len(no_asn_ips) - private_ip_count_no_asn)
 
@@ -549,11 +592,17 @@ def print_detailed_asn_statistics(
     stats_list = []
     total_counted_ips = 0
 
+    asn_index = build_asn_index(asn_group_map)
+
     for asn, count in asn_counter_all.items():
         if asn == 'ASUNKNOWN':
             org, country = "Unknown", "XX"
         else:
-            org, country = get_asn_info_from_map(asn, asn_group_map)
+            entry = asn_index.get(asn)
+            if entry:
+                org, country = entry['org'], entry['country']
+            else:
+                org, country = "Unknown", "XX"
         stats_list.append((asn, org, country, count))
         total_counted_ips += count
 
@@ -572,14 +621,14 @@ def print_detailed_asn_statistics(
         percentage = (count / total_ips_processed) * 100 if total_ips_processed > 0 else 0
         org_short = org[:50] + "..." if len(org) > 50 else org
 
-        # Поиск данных в asn_group_map (только для ASN, прошедших фильтрацию)
-        prefix_count = 0
-        total_ips_in_map = 0
-        for (map_asn, _, _), data in asn_group_map.items():
-            if map_asn == asn:
-                prefix_count = len(data['prefixes'])
-                total_ips_in_map = data['total_ips']
-                break
+        # Поиск данных в asn_index (только для ASN, прошедших фильтрацию)
+        entry = asn_index.get(asn)
+        if entry:
+            prefix_count = entry['prefix_count']
+            total_ips_in_map = entry['total_ips_in_map']
+        else:
+            prefix_count = 0
+            total_ips_in_map = 0
 
         if prefix_count > 0:
             avg_per_prefix = total_ips_in_map / prefix_count
@@ -618,13 +667,18 @@ def print_geo_statistics(
     country_stats = defaultdict(lambda: {'asn_set': set(), 'ip_count': 0})
 
 
+    asn_index = build_asn_index(asn_group_map)
+
     for asn, count in asn_counter_all.items():
         if asn == 'ASUNKNOWN':
             country = 'XX'
             org = 'Unknown'
         else:
-
-            org, country = get_asn_info_from_map(asn, asn_group_map)
+            entry = asn_index.get(asn)
+            if entry:
+                org, country = entry['org'], entry['country']
+            else:
+                org, country = 'Unknown', 'XX'
 
         country_stats[country]['asn_set'].add(asn)
         country_stats[country]['ip_count'] += count
@@ -763,24 +817,48 @@ def generate_json_report(
             "exclude_non_aggregated_ips": exclude_non_aggregated_ips
         }
 
-        # Функция Bogon filtered
-        def is_bogon_ip(ip_str: str) -> bool:
-            try:
-                ip = ipaddress.IPv4Address(ip_str)
-                return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved
-            except:
-                return True
+        # === Предрасчёт по префиксам (один проход) ===
+        # Для каждого ASN: список (prefix, public_ips, aggregated)
+        # public_ips — только не-BOGON; aggregated — прошёл ли порог
+        excluded_ips_count = 0  # Подсчёт исключенных IP (считается здесь один раз)
+        total_bogon_filtered = 0  # Общий счётчик BOGON
+
+        asn_public_prefixes_cache: Dict[str, List[Tuple[Any, List[str], bool]]] = {}
+
+        for (asn, org, country), data in asn_group_map.items():
+            if asn == 'ASPRIVATE':
+                for ips in data['prefixes'].values():
+                    total_bogon_filtered += len(ips)
+                continue
+
+            public_entries: List[Tuple[Any, List[str], bool]] = []
+            for prefix, ips in data['prefixes'].items():
+                public_ips = [ip for ip in ips if not is_bogon_ip(ip)]
+                total_bogon_filtered += (len(ips) - len(public_ips))
+
+                if not public_ips:
+                    continue
+
+                if exclude_non_aggregated_ips and len(public_ips) < prefix_threshold:
+                    excluded_ips_count += len(public_ips)
+                    continue
+
+                aggregated = len(public_ips) >= prefix_threshold
+                public_entries.append((prefix, public_ips, aggregated))
+
+            if public_entries:
+                asn_public_prefixes_cache[asn] = public_entries
 
         # Подготовка GEO распределения с детализацией по ASN
         geo_distribution = {}
-        excluded_ips_count = 0  # Подсчёт исключенных IP
-        total_bogon_filtered = 0  # Общий счётчик BOGON
 
         for (asn, org, country), data in asn_group_map.items():
             # Пропускает ASPRIVATE
             if asn == 'ASPRIVATE':
-                for ips in data['prefixes'].values():
-                    total_bogon_filtered += len(ips)
+                continue
+
+            public_entries = asn_public_prefixes_cache.get(asn, [])
+            if not public_entries:
                 continue
 
             if country not in geo_distribution:
@@ -791,49 +869,32 @@ def generate_json_report(
                     "asns": []
                 }
 
-            # Фильтр Bogon IP ASN
             asn_public_ips = 0
             asn_public_prefixes = 0
             prefixes_info = []
 
-            for prefix, ips in data['prefixes'].items():
-                public_ips = [ip for ip in ips if not is_bogon_ip(ip)]
-
-                if not public_ips:
-                    total_bogon_filtered += len(ips)
-                    continue
-
-                total_bogon_filtered += (len(ips) - len(public_ips))
-
-                # Исключение неагрегированных IP
-                if exclude_non_aggregated_ips and len(public_ips) < prefix_threshold:
-                    # Исключает одиночные публичные IP (не достигшие порога - exclude_non_aggregated_ips)
-                    excluded_ips_count += len(public_ips)
-                    continue
-
+            for prefix, public_ips, aggregated in public_entries:
                 asn_public_ips += len(public_ips)
                 asn_public_prefixes += 1
                 prefixes_info.append({
                     "network": str(prefix),
                     "ip_count": len(public_ips),
-                    "aggregated": len(public_ips) >= prefix_threshold,
+                    "aggregated": aggregated,
                     "ips": sorted(public_ips)
                 })
 
-            if asn_public_ips > 0:
-                geo_distribution[country]["asn_count"] += 1
-                geo_distribution[country]["ip_count"] += asn_public_ips
-                geo_distribution[country]["prefix_count"] += asn_public_prefixes
+            geo_distribution[country]["asn_count"] += 1
+            geo_distribution[country]["ip_count"] += asn_public_ips
+            geo_distribution[country]["prefix_count"] += asn_public_prefixes
 
-                # Детальная информация по каждому ASN в стране
-                asn_info = {
-                    "asn": asn,
-                    "org": org,
-                    "ip_count": asn_public_ips,
-                    "prefix_count": asn_public_prefixes,
-                    "prefixes": prefixes_info
-                }
-                geo_distribution[country]["asns"].append(asn_info)
+            asn_info = {
+                "asn": asn,
+                "org": org,
+                "ip_count": asn_public_ips,
+                "prefix_count": asn_public_prefixes,
+                "prefixes": prefixes_info
+            }
+            geo_distribution[country]["asns"].append(asn_info)
 
         # Сортировка ASN внутри каждой страны по количеству IP
         for country in geo_distribution:
@@ -847,6 +908,10 @@ def generate_json_report(
             if asn == 'ASPRIVATE':
                 continue
 
+            public_entries = asn_public_prefixes_cache.get(asn, [])
+            if not public_entries:
+                continue
+
             asn_entry = {
                 "asn": asn,
                 "org": org,
@@ -856,34 +921,19 @@ def generate_json_report(
                 "prefixes": []
             }
 
-            prefix_count = 0
-
-            for prefix, ips in data['prefixes'].items():
-                # Фильтр Bogon IP
-                public_ips = [ip for ip in ips if not is_bogon_ip(ip)]
-
-                if not public_ips:
-                    continue
-
-                if exclude_non_aggregated_ips and len(public_ips) < prefix_threshold:
-                    excluded_ips_count += len(public_ips)
-                    continue
-
+            for prefix, public_ips, aggregated in public_entries:
                 prefix_entry = {
                     "network": str(prefix),
                     "ip_count": len(public_ips),
-                    "aggregated": len(public_ips) >= prefix_threshold,
+                    "aggregated": aggregated,
                     "ips": sorted(public_ips)
                 }
                 asn_entry["prefixes"].append(prefix_entry)
                 asn_entry["total_ips"] += len(public_ips)
-                prefix_count += 1
 
-            if asn_entry["prefixes"]:
-                asn_entry["prefix_count"] = prefix_count
-                # Сортировка префиксов по количеству IP
-                asn_entry["prefixes"].sort(key=lambda x: x["ip_count"], reverse=True)
-                asn_hierarchy.append(asn_entry)
+            asn_entry["prefix_count"] = len(asn_entry["prefixes"])
+            asn_entry["prefixes"].sort(key=lambda x: x["ip_count"], reverse=True)
+            asn_hierarchy.append(asn_entry)
 
         unprocessed_ips_list = []
         no_asn_excluded_count = 0
@@ -920,28 +970,20 @@ def generate_json_report(
         }
 
         # Сводка по всем ASN (включая отфильтрованные)
+        asn_index = build_asn_index(asn_group_map)
         all_asn_summary = []
+
         for asn, count in asn_counter_all.items():
-            org = "Unknown"
-            country = "XX"
-            for (map_asn, map_org, map_country), _ in asn_group_map.items():
-                if map_asn == asn:
-                    org = map_org
-                    country = map_country
-                    break
+            entry = asn_index.get(asn)
+            if entry:
+                org = entry['org']
+                country = entry['country']
+            else:
+                org = "Unknown"
+                country = "XX"
 
             # Определяет, попал ли ASN в финальный RSC после всех фильтров
-            in_final_rsc = False
-            for (map_asn, _, _), data in asn_group_map.items():
-                if map_asn == asn:
-                    # Проверяет, есть ли у этого ASN префиксы после исключения неагрегированных
-                    for prefix, ips in data['prefixes'].items():
-                        public_ips = [ip for ip in ips if not is_bogon_ip(ip)]
-                        if public_ips:
-                            if not (exclude_non_aggregated_ips and len(public_ips) < prefix_threshold):
-                                in_final_rsc = True
-                                break
-                    break
+            in_final_rsc = asn in asn_public_prefixes_cache
 
             all_asn_summary.append({
                 "asn": asn,
@@ -972,22 +1014,12 @@ def generate_json_report(
 
                 total_count = asn_counter_all.get(asn, 0)
 
-                valid_prefixes = []
-                for prefix, ips in data['prefixes'].items():
-                    public_ips = [ip for ip in ips if not is_bogon_ip(ip)]
-                    if public_ips:
-                        if not (exclude_non_aggregated_ips and len(public_ips) < prefix_threshold):
-                            valid_prefixes.append(prefix)
-
-                if not valid_prefixes:
+                public_entries = asn_public_prefixes_cache.get(asn, [])
+                if not public_entries:
                     continue
 
-                prefix_count = len(valid_prefixes)
-                ip_count_in_map = sum(
-                    len([ip for ip in ips if not is_bogon_ip(ip) and not (exclude_non_aggregated_ips and len([ip2 for ip2 in ips if not is_bogon_ip(ip2)]) < prefix_threshold)])
-                    for prefix, ips in data['prefixes'].items()
-                    if prefix in valid_prefixes
-                )
+                prefix_count = len(public_entries)
+                ip_count_in_map = sum(len(public_ips) for _, public_ips, _ in public_entries)
 
                 # Рассчет среднего IP на префикс
                 avg_per_prefix = ip_count_in_map / prefix_count if prefix_count > 0 else 0
@@ -1235,115 +1267,117 @@ class IpAnalystCore:
             self.logger.info("Загрузка MMDB базы ASN...")
             mmdb_reader = self.load_asn_mmdb(as_mmdb_path)
 
-            # Логика фильтрации DNS
-            if dns_yaml_path.lower() == 'none':
-                self.logger.info("DNS фильтрация отключена - используются все исходные IP-адреса")
-                unique_ips = all_source_ips
-            else:
-                self.logger.info("Загрузка DNS записей...")
-                dns_ips = self.load_dns_ips(dns_yaml_path)
-                unique_ips = all_source_ips - dns_ips
-                self.logger.info(f"Найдено {len(unique_ips)} уникальных IP-адресов")
+            try:
+                # Логика фильтрации DNS
+                if dns_yaml_path.lower() == 'none':
+                    self.logger.info("DNS фильтрация отключена - используются все исходные IP-адреса")
+                    unique_ips = all_source_ips
+                else:
+                    self.logger.info("Загрузка DNS записей...")
+                    dns_ips = self.load_dns_ips(dns_yaml_path)
+                    unique_ips = all_source_ips - dns_ips
+                    self.logger.info(f"Найдено {len(unique_ips)} уникальных IP-адресов")
+    
+                if not unique_ips:
+                    self.logger.warning("Нет уникальных IP-адресов для обработки")
+                    return
+    
+                # Обработка IP с MMDB
+                self.logger.info("Обработка IP-адресов с MMDB...")
+                asn_group_map, no_asn_ips, asn_counter = self.process_ips_with_mmdb(
+                    sorted(unique_ips),
+                    mmdb_reader,
+                    asn_include,
+                    asn_exclude,
+                    country_include,
+                    country_exclude,
+                    prefix_size,
+                    self.field_mapping
+                )
+    
+                # Статистика
+                total_with_asn = sum(data['total_ips'] for data in asn_group_map.values())
+                common_prefixes = sum(
+                    1 for data in asn_group_map.values()
+                    for ips in data['prefixes'].values()
+                    if len(ips) >= prefix_threshold
+                )
+    
+                self.logger.info(
+                    f"Итоговая статистика:\n"
+                    f"- IP с найденной ASN информацией: {total_with_asn}\n"
+                    f"- IP без ASN информации: {len(no_asn_ips)}\n"
+                    f"- Уникальных ASN: {len(asn_group_map)}\n"
+                    f"- Префиксов для агрегации (>= {prefix_threshold} IP): {common_prefixes}"
+                )
+    
+                # Вызов функций статистики:
+                self.print_detailed_asn_statistics(
+                    asn_counter_all=asn_counter,
+                    asn_group_map=asn_group_map,
+                    total_ips_processed=len(unique_ips),
+                    asn_include=asn_include
+                )
+    
+                self.print_geo_statistics(
+                    asn_counter_all=asn_counter,
+                    asn_group_map=asn_group_map,
+                    total_ips_processed=len(unique_ips)
+                )
 
-            if not unique_ips:
-                self.logger.warning("Нет уникальных IP-адресов для обработки")
-                return
+                recommended = self.calculate_recommended_thresholds(asn_group_map)
 
-            # Обработка IP с MMDB
-            self.logger.info("Обработка IP-адресов с MMDB...")
-            asn_group_map, no_asn_ips, asn_counter = self.process_ips_with_mmdb(
-                sorted(unique_ips),
-                mmdb_reader,
-                asn_include,
-                asn_exclude,
-                country_include,
-                country_exclude,
-                prefix_size,
-                self.field_mapping
-            )
+                # Сбор всех prefix_counts для распределения
+                prefix_counts = []
+                for _, data in asn_group_map.items():
+                    for ips in data['prefixes'].values():
+                        prefix_counts.append(len(ips))
 
-            # Статистика
-            total_with_asn = sum(data['total_ips'] for data in asn_group_map.values())
-            common_prefixes = sum(
-                1 for data in asn_group_map.values()
-                for ips in data['prefixes'].values()
-                if len(ips) >= prefix_threshold
-            )
+                self.logger.info(f"=== РЕКОМЕНДАЦИИ ПО АГРЕГАЦИИ ===")
+                self.logger.info(f"Проанализировано префиксов /24: {len(prefix_counts)}")
 
-            self.logger.info(
-                f"Итоговая статистика:\n"
-                f"- IP с найденной ASN информацией: {total_with_asn}\n"
-                f"- IP без ASN информации: {len(no_asn_ips)}\n"
-                f"- Уникальных ASN: {len(asn_group_map)}\n"
-                f"- Префиксов для агрегации (>= {prefix_threshold} IP): {common_prefixes}"
-            )
+                if prefix_counts:
+                    avg_per_prefix = sum(prefix_counts) / len(prefix_counts)
+                    self.logger.info(f"Среднее количество IP в префиксе /24: {avg_per_prefix:.2f}")
 
-            # Вызов функций статистики:
-            self.print_detailed_asn_statistics(
-                asn_counter_all=asn_counter,
-                asn_group_map=asn_group_map,
-                total_ips_processed=len(unique_ips),
-                asn_include=asn_include
-            )
+                    # Вывод рекомендаций
+                    self.logger.info(f"Баланс (компактность + точность): {recommended['balance']}")
+                    self.logger.info(f"Макс. компактность листа (агрегировать всё возможное): {recommended['compact']}")
+                    self.logger.info(f"Макс. точность листа (только насыщенные префиксы): {recommended['precise']}")
 
-            self.print_geo_statistics(
-                asn_counter_all=asn_counter,
-                asn_group_map=asn_group_map,
-                total_ips_processed=len(unique_ips)
-            )
+                    distr_info = []
+                    for threshold in [1, 2, 3, 5, 10]:
+                        count_above = sum(1 for c in prefix_counts if c >= threshold)
+                        percentage = (count_above / len(prefix_counts)) * 100
+                        distr_info.append(f"{threshold}+: {count_above} преф. ({percentage:.1f}%)")
+                    self.logger.debug(f"Распределение префиксов по количеству IP: {', '.join(distr_info)}")
 
-            recommended = self.calculate_recommended_thresholds(asn_group_map)
+                if output_filename_config and output_filename_config.lower() != 'none':
+                    # Использовать заданное имя из конфига для файла И для листа
+                    list_name = output_filename_config
+                    output_filename_base = output_filename_config
+                else:
+                    # Использовать автоматически определенное имя
+                    list_name = dir_name
+                    output_filename_base = dir_name
 
-            # Сбор всех prefix_counts для распределения
-            prefix_counts = []
-            for _, data in asn_group_map.items():
-                for ips in data['prefixes'].values():
-                    prefix_counts.append(len(ips))
+                # Подготовка выходного файла
+                output_filename = f"{output_filename_base}-ipv4.rsc"
+                output_path = os.path.join(self.validate_directory(output_dir, "Выходная директория"), output_filename)
 
-            self.logger.info(f"=== РЕКОМЕНДАЦИИ ПО АГРЕГАЦИИ ===")
-            self.logger.info(f"Проанализировано префиксов /24: {len(prefix_counts)}")
+                self.logger.info(f"Имя листа в RSC: {list_name}")
+                self.logger.info(f"Имя выходного файла: {output_filename}")
 
-            if prefix_counts:
-                avg_per_prefix = sum(prefix_counts) / len(prefix_counts)
-                self.logger.info(f"Среднее количество IP в префиксе /24: {avg_per_prefix:.2f}")
+                self.logger.info(f"Создание файла {output_filename} с листом '{list_name}'...")
 
-                # Вывод рекомендаций
-                self.logger.info(f"Баланс (компактность + точность): {recommended['balance']}")
-                self.logger.info(f"Макс. компактность листа (агрегировать всё возможное): {recommended['compact']}")
-                self.logger.info(f"Макс. точность листа (только насыщенные префиксы): {recommended['precise']}")
+                content = self.generate_rsc_content_mmdb(
+                    asn_group_map,
+                    no_asn_ips,
+                    list_name
+                )
 
-                distr_info = []
-                for threshold in [1, 2, 3, 5, 10]:
-                    count_above = sum(1 for c in prefix_counts if c >= threshold)
-                    percentage = (count_above / len(prefix_counts)) * 100
-                    distr_info.append(f"{threshold}+: {count_above} преф. ({percentage:.1f}%)")
-                self.logger.debug(f"Распределение префиксов по количеству IP: {', '.join(distr_info)}")
-
-            if output_filename_config and output_filename_config.lower() != 'none':
-                # Использовать заданное имя из конфига для файла И для листа
-                list_name = output_filename_config
-                output_filename_base = output_filename_config
-            else:
-                # Использовать автоматически определенное имя
-                list_name = dir_name
-                output_filename_base = dir_name
-
-            # Подготовка выходного файла
-            output_filename = f"{output_filename_base}-ipv4.rsc"
-            output_path = os.path.join(self.validate_directory(output_dir, "Выходная директория"), output_filename)
-
-            self.logger.info(f"Имя листа в RSC: {list_name}")
-            self.logger.info(f"Имя выходного файла: {output_filename}")
-
-            self.logger.info(f"Создание файла {output_filename} с листом '{list_name}'...")
-
-            content = self.generate_rsc_content_mmdb(
-                asn_group_map,
-                no_asn_ips,
-                list_name
-            )
-
-            mmdb_reader.close()
+            finally:
+                mmdb_reader.close()
 
             with open(output_path, 'w') as f:
                 f.write(content)
