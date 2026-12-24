@@ -41,6 +41,7 @@ main_start:
       getting_saving_addressLists: false       ### Запускать группу скриптов getting_saving_addressLists (True/False)
       gen_filter_forwarding: false             ### Запускать группу скриптов gen_filter_forwarding (True/False)
       ip_comparator: false                     ### Запускать группу скриптов ip_comparator (True/False)
+      enrich_catsort_domains: false            ### Запускать группу скриптов enrich_catsort_domains (True/False)
     maintenance:                             ## Обслуживающий функционал системы
       logs_rotate: false                      ### Запускать скрипт logs_rotate.py (True/False)
 
@@ -72,6 +73,7 @@ main_start:
       getting_saving_addressLists: "1d"
       gen_filter_forwarding: "12h"
       ip_comparator: "20m"
+      enrich_catsort_domains: "7d"
     maintenance:                             ## Актуальность запусков обслуживающего функционала
       logs_rotate: "false"                   ### Отключен - запуск без ограничений
 
@@ -113,6 +115,7 @@ main_start:
         - "gen_filter_forwarding.py"
         - "getting_saving_addressLists.py"
         - "ip_comparator.py"
+        - "enrich_catsort_domains.py"
       base_name_patterns:
         backup_Mikrotik: "^backup_Mikrotik"
         lm_sensors: "^lm_sensors"
@@ -127,7 +130,8 @@ main_start:
         json_to_txt: "^json_to_txt"
         getting_saving_addressLists: "^getting_saving_addressLists"
         gen_filter_forwarding: "^gen_filter_forwarding"
-        ip_comparator: "^ip_comparator" 
+        ip_comparator: "^ip_comparator"
+        enrich_catsort_domains: "^enrich_catsort_domains" 
     maintenance:                      ## Обслуживающая группа
       patterns: ["*.py"]
       base_name_patterns:
