@@ -37,20 +37,9 @@ if str(_PROJECT_ROOT) not in sys.path:
 ## Определение конфигурации и параметров
 from core.maintenance.config_manager import get_config
 
-# Создание директории logs/fetch_as_prefixes
 log_path = Path('logs/base/fetch_as_prefixes/fetch_as_prefixes.log')
 log_path.parent.mkdir(parents=True, exist_ok=True)
 
-# Настройка логгера
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S',
-    handlers=[
-        logging.FileHandler(log_path),
-        logging.StreamHandler()
-    ]
-)
 logger = logging.getLogger(__name__)
 
 def parse_args():
@@ -84,11 +73,55 @@ def load_config():
         )
         sys.exit(1)
 
-    # Дефолт режима (сохранён для обратной совместимости)
+    # Дефолт режима (для обратной совместимости)
     if 'mode' not in fetch_config:
         fetch_config['mode'] = 'api'
 
     return fetch_config
+
+def setup_logging(config):
+    """Настройка логирования из конфига (секция logging)."""
+    logging_section = config.get("logging")
+    if logging_section is None:
+        logging.getLogger().warning(
+            "Секция 'logging' отсутствует в конфигурации! "
+            "Используется уровень INFO по умолчанию. "
+            "Проверьте configs/modules/base/fetch_as_prefixes.yaml и работу config_manager.get_config()."
+        )
+        log_level = "INFO"
+    else:
+        log_level = str(logging_section.get("log_level", "INFO")).upper()
+
+    numeric_level = getattr(logging, log_level, None)
+    if numeric_level is None:
+        logging.getLogger().warning(
+            f"Некорректный log_level='{log_level}', используется INFO"
+        )
+        numeric_level = logging.INFO
+
+    root = logging.getLogger()
+    for h in root.handlers[:]:
+        root.removeHandler(h)
+        h.close()
+
+    formatter = logging.Formatter(
+        fmt='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    file_handler = logging.FileHandler(log_path)
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    root.setLevel(numeric_level)
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+
+    module_logger = logging.getLogger(__name__)
+    module_logger.setLevel(numeric_level)
+
+    module_logger.debug(f"Логирование настроено: level={log_level} (numeric={numeric_level})")
+    return module_logger
 
 def get_address_lists(name_list=None):
     """Получает список AddressLists для обработки"""
@@ -1032,25 +1065,40 @@ def load_prefixes_from_table(table_file: Path, asn_list: list, config: dict) -> 
 
 def main():
     args = parse_args()
+
+    # 1) Временное логирование (WARNING), чтобы что-то видеть до загрузки конфига
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+        handlers=[logging.StreamHandler()],
+        force=True,
+    )
+
+    # 2) Загрузка конфигурации
     config = load_config()
 
-    logging.info("\n===== Запуск fetch_as_prefixes.py - получение префиксов ASN  =====")
-    logging.info(f"Режим работы: {config.get('mode', 'api')}")
+    # 3) Настройка логирования из конфига
+    global logger
+    logger = setup_logging(config)
+
+    logger.info("\n===== Запуск fetch_as_prefixes.py - получение префиксов ASN  =====")
+    logger.info(f"Режим работы: {config.get('mode', 'api')}")
 
     # Получение списков для обработки
     try:
         lists = get_address_lists(args.name_list)
-        logging.info(f"Найдены списки для обработки: {lists}")
+        logger.info(f"Найдены списки для обработки: {lists}")
     except Exception as e:
-        logging.error(f"Ошибка получения списка AddressLists: {e}")
+        logger.error(f"Ошибка получения списка AddressLists: {e}")
         sys.exit(1)
 
     # Обработка каждого AddressList
     for list_name in lists:
-        logging.info(f"\n=== Начало обработки AddressList: {list_name} ===")
+        logger.info(f"\n=== Начало обработки AddressList: {list_name} ===")
         process_list(list_name, config)
 
-    logging.info("===== Скрипт успешно выполнен! =====")
+    logger.info("===== Скрипт успешно выполнен! =====")
 
 if __name__ == "__main__":
     start_time = time.time()

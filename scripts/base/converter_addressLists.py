@@ -52,20 +52,61 @@ log_path = Path('logs/base/converter_addressLists/converter_addressLists.log')
 log_path.parent.mkdir(parents=True, exist_ok=True)
 
 def setup_logging(config):
-    """Настройка логирования из конфига"""
-    log_level = config.get("log_level", "INFO").upper()
-    numeric_level = getattr(logging, log_level, logging.INFO)
-    logging.basicConfig(
-        level=numeric_level,
-        format='%(asctime)s - %(levelname)s - %(message)s',
+    """Настройка логирования из конфига.
+
+    Приоритет источников уровня логирования:
+      1. config['logging']['log_level']  (новая схема)
+      2. config['log_level']             (legacy, верхний уровень)
+      3. 'INFO'                          (дефолт)
+    """
+    logging_section = config.get("logging")
+    if isinstance(logging_section, dict) and "log_level" in logging_section:
+        log_level = str(logging_section.get("log_level", "INFO")).upper()
+        source = "logging.log_level"
+    elif "log_level" in config:
+        log_level = str(config.get("log_level", "INFO")).upper()
+        source = "log_level (legacy)"
+    else:
+        logging.getLogger().info(
+            "Секция 'logging' отсутствует в конфигурации! "
+            "Используется уровень INFO по умолчанию. "
+            "Проверьте модульный YAML и работу config_manager.get_config()."
+        )
+        log_level = "INFO"
+        source = "default"
+
+    numeric_level = getattr(logging, log_level, None)
+    if numeric_level is None:
+        logging.getLogger().warning(
+            f"Некорректный log_level='{log_level}', используется INFO"
+        )
+        numeric_level = logging.INFO
+        log_level = "INFO"
+
+    root = logging.getLogger()
+    for h in root.handlers[:]:
+        root.removeHandler(h)
+        h.close()
+
+    formatter = logging.Formatter(
+        fmt='%(asctime)s - %(levelname)s - %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S',
-        handlers=[
-            logging.FileHandler(log_path),
-            logging.StreamHandler()
-        ],
-    force=True,
     )
-    return logging.getLogger(__name__)
+    file_handler = logging.FileHandler(log_path)
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    root.setLevel(numeric_level)
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+
+    module_logger = logging.getLogger(__name__)
+    module_logger.setLevel(numeric_level)
+    module_logger.debug(
+        f"Логирование настроено: level={log_level} (numeric={numeric_level}), источник={source}"
+    )
+    return module_logger
 
 def load_comment_cache(list_name, config):
     """Загружает кэш комментариев для каждого списка с проверкой TTL"""
@@ -522,9 +563,17 @@ def process_dns_file(results_path, config):
         }
 
         # Параметры конвертирования
-        skip_ipv4 = config["settings_gen"]["skip_ips"].get("ipv4", False)
-        skip_ipv6 = config["settings_gen"]["skip_ips"].get("ipv6", False)
-        skip_dnsFWD = config["settings_gen"].get("skip_dnsFWD", False)
+        settings_gen = config.get("settings_gen", {}) or {}
+
+        _raw_skip_ips = settings_gen.get("skip_ips", False)
+        if isinstance(_raw_skip_ips, dict):
+            skip_ipv4 = bool(_raw_skip_ips.get("ipv4", False))
+            skip_ipv6 = bool(_raw_skip_ips.get("ipv6", False))
+        else:
+            skip_ipv4 = skip_ipv6 = bool(_raw_skip_ips)
+
+        skip_dnsFWD = bool(settings_gen.get("skip_dnsFWD", False))
+        skip_domains = bool(settings_gen.get("skip_domains", False))
         max_private_components = config.get("settings_gen", {}).get("max_private_components", 4)
         merge_private_suffixes = config.get("settings_gen", {}).get("merge_private_suffixes", False)
 
@@ -606,7 +655,7 @@ def process_dns_file(results_path, config):
                                 stats['cached_comments_used'] += 1
 
                 # Обработка доменов
-                if not config["settings_gen"]["skip_domains"]:
+                if not skip_domains:
                     # Проверяет наличие IPv4
                     has_ipv4 = False
                     if 'ipv4' in info:
@@ -665,7 +714,7 @@ def process_dns_file(results_path, config):
 
         # Генерация RSC файлов из собранных данных
         for category, domains in all_data['categories_domains'].items():
-            if not config["settings_gen"]["skip_domains"]:
+            if not skip_domains:
                 # Создание *-domains-v4.rsc
                 ipv4_domains = {domain: info for domain, info in domains.items()
                                if info['info'].get('ipv4') and (
@@ -782,8 +831,9 @@ def process_dns_file(results_path, config):
 
 def process_asn_file(asn_path, list_name, config):
     """Обработка файла results-as.json и генерация .rsc файлов"""
-    if config["settings_gen"].get("skip_asn", False):
-        logger.debug(f"Пропуск ASN по конфигу (skip_asn=True)")
+    settings_gen = config.get("settings_gen", {}) or {}
+    if bool(settings_gen.get("skip_asn", False)):
+        logger.debug("Пропуск ASN по конфигу (skip_asn=True)")
         return None
 
     try:
@@ -997,16 +1047,18 @@ def remove_duplicates_from_rsc(list_name):
 def main():
     try:
         start_time = datetime.now()
+
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S',
+            handlers=[logging.StreamHandler()],
+            force=True,
+        )
+
         config = load_config()
         global logger
-        logger = setup_logging({})
-        config = load_config()
         logger = setup_logging(config)
-        log_level = config.get("log_level", "INFO").upper()
-        logging.getLogger().setLevel(getattr(logging, log_level, logging.INFO))
-        for handler in logging.getLogger().handlers:
-            handler.setLevel(getattr(logging, log_level, logging.INFO))
-        logger.info("\n===== Запуск converter_addressLists.py - генератор RSC файлов для MikroTik =====")
 
         # Проверка list_name на наличие в configs/address_lists.yaml
         check_list_names_in_address_lists(config)
@@ -1041,6 +1093,9 @@ def main():
         # Получение списка имён для обработки из конфига
         target_lists = config.get("list_name", [])
 
+        settings_gen = config.get("settings_gen", {}) or {}
+        skip_asn = bool(settings_gen.get("skip_asn", False))
+
         for list_dir in input_dir.iterdir():
             if not list_dir.is_dir():
                 continue
@@ -1066,13 +1121,13 @@ def main():
                 logger.warning(f"DNS файл не найден: {dns_file}")
             # Обработка ASN данных
             asn_file = list_dir / "AS" / "results-as.json"
-            if not config["settings_gen"].get("skip_asn", False) and asn_file.exists():
+            if not skip_asn and asn_file.exists():
                 stats = process_asn_file(asn_file, list_dir.name, config)
                 if stats:
                     processed = True
                     for key in ['as_count', 'ipv4_prefixes', 'ipv6_prefixes']:
                         total_stats[key] += stats.get(key, 0)
-            elif not config["settings_gen"].get("skip_asn", False):
+            elif not skip_asn:
                 logger.warning(f"ASN файл не найден: {asn_file}")
             if not processed:
                 logger.warning(f"Нет данных для обработки в {list_dir.name}")

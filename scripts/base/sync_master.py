@@ -69,10 +69,9 @@ MODE_FILE_PATTERNS = {
 def parse_args():
     """Парсинг аргументов командной строки (опциональные)"""
     parser = argparse.ArgumentParser(description='Синхронизация Address Lists MikroTik')
-    valid_modes = ["domains", "ips", "asn", "dom-asn", "ips-asn", "dns-fwd"]
     parser.add_argument("--mode-run",
-                       choices=valid_modes,
-                       help=f"Режим работы ({'/'.join(valid_modes)})")
+                       choices=VALID_MODES,
+                       help=f"Режим работы ({'/'.join(VALID_MODES)})")
     parser.add_argument("--list-name", help="Синхронизировать конкретный AddressList")
     parser.add_argument("--dry-run", action="store_true", help="Тестовый режим без изменений")
     return parser.parse_args()
@@ -1055,11 +1054,10 @@ def main():
     ipv6_enabled = sync_settings.get("ipv6_sync", False)
 
     # Проверка и определение режима работы
-    valid_modes = ["domains", "ips", "asn", "dom-asn", "ips-asn"]
     mode = args.mode_run if args.mode_run is not None else config["sync_master"]["setting_sync"].get("mode", "domains")
 
-    if mode not in valid_modes:
-        logging.error(f"ОШИБКА: Недопустимый режим работы '{mode}'. Допустимые режимы: {', '.join(valid_modes)}")
+    if mode not in VALID_MODES:
+        logging.error(f"ОШИБКА: Недопустимый режим работы '{mode}'. Допустимые режимы: {', '.join(VALID_MODES)}")
         exit(1)
 
     logging.info("\n===== Запуск sync_master.py - синхронизация Master устройств =====")

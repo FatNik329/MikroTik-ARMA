@@ -265,6 +265,29 @@ class MikroTikSyncer:
             'enabled': False, 'count_slave': 2, 'max_workers': 4, 'batch_size': 50, 'delay': 0.3
         })
 
+        # Таймаут проверки доступности (ping + TCP), сек
+        self.sync_timeout = self.config['slave_settings'].get('setting_sync', {}).get('timeout', 3)
+        try:
+            self.sync_timeout = int(self.sync_timeout)
+        except (TypeError, ValueError):
+            self.logger.warning(f"Некорректный setting_sync.timeout={self.sync_timeout!r}, используем 3")
+            self.sync_timeout = 3
+
+        # Пауза между операциями: parallel.delay главнее setting_sync.update_delay
+        setting_sync = self.config['slave_settings'].get('setting_sync', {})
+        self.update_delay = self.parallel_settings.get('delay')
+        if self.update_delay is None:
+            self.update_delay = setting_sync.get('update_delay', 0.05)
+        try:
+            self.update_delay = float(self.update_delay)
+        except (TypeError, ValueError):
+            self.logger.warning(f"Некорректная пауза {self.update_delay!r}, используем 0.05")
+            self.update_delay = 0.05
+
+        # Размер пачки: parallel.batch_size главнее setting_sync.batch_size
+        if 'batch_size' not in self.parallel_settings or self.parallel_settings.get('batch_size') is None:
+            self.parallel_settings['batch_size'] = setting_sync.get('batch_size', 50)
+
         # Применение приоритетов параметров из mikrotik.yaml
         mikrotik_config = self.config.get('mikrotik', {})
         if 'batch_size' in mikrotik_config:
@@ -302,7 +325,11 @@ class MikroTikSyncer:
                     elif key == 'update_delay':
                         slave_settings.setdefault('setting_sync', {})[key] = mikrotik_config[key]
                     elif key == 'timeout':
-                        slave_settings[key] = mikrotik_config[key]
+                        slave_settings.setdefault('setting_sync', {})[key] = mikrotik_config[key]
+            if 'update_delay' in mikrotik_config or (
+                'setting_sync' in mikrotik_config and 'update_delay' in mikrotik_config['setting_sync']
+            ):
+                slave_settings.setdefault('parallel', {}).pop('delay', None)
 
             # Проверка вложенной структуры mikrotik.yaml
             if 'parallel' in mikrotik_config and 'batch_size' in mikrotik_config['parallel']:
@@ -407,7 +434,9 @@ class MikroTikSyncer:
         self.logger.info(f"\n=== Slave: {slave_name} ({slave_ip}) ===")
 
         # Проверка доступности
-        available, ping_time = DeviceChecker.check_device_available(slave_ip, port)
+        available, ping_time = DeviceChecker.check_device_available(
+            slave_ip, port, timeout=self.sync_timeout
+        )
         if not available:
             self.logger.error(f"Устройство {slave_name} недоступно")
             return False
@@ -541,8 +570,7 @@ class MikroTikSyncer:
 
             if items:
                 resource.set(id=items[0]['id'], comment=str(new_comment))
-                update_delay = self.config['slave_settings']['setting_sync'].get('update_delay', 0.05)
-                time.sleep(update_delay)
+                time.sleep(self.update_delay)
         except Exception as e:
             self.error_counter += 1
             self.logger.error(f"Ошибка обновления {address}: {str(e)}")
@@ -586,8 +614,7 @@ class MikroTikSyncer:
             if items:
                 for item in items:
                     resource.remove(id=item['id'])
-                update_delay = self.config['slave_settings']['setting_sync'].get('update_delay', 0.05)
-                time.sleep(update_delay)
+                time.sleep(self.update_delay)
         except Exception as e:
             self.error_counter += 1
             self.logger.error(f"Ошибка удаления {address}: {str(e)}")
@@ -666,7 +693,9 @@ class MikroTikSyncer:
         port = 8729 if use_ssl else 8728
 
         # Проверка доступности
-        available, _ = DeviceChecker.check_device_available(master_ip, port)
+        available, _ = DeviceChecker.check_device_available(
+            master_ip, port, timeout=self.sync_timeout
+        )
         if not available:
             self.logger.error(f"Master {master_ip} недоступен")
             stats['unavailable_slaves'].update(s['name'] for s in master_config['slaves'])
@@ -914,7 +943,7 @@ class MikroTikSyncer:
                         address_list=str(new_address_list),
                         comment=str(new_comment) if new_comment else ""
                     )
-                    time.sleep(self.config['slave_settings']['setting_sync'].get('update_delay', 0.05))
+                    time.sleep(self.update_delay)
             except Exception as e:
                 self.error_counter += 1
                 self.logger.error(f"Ошибка обновления DNS FWD {name}->{forward_to}: {str(e)}")
@@ -931,7 +960,7 @@ class MikroTikSyncer:
                     ttl='1d',
                     match_subdomain='yes'
                 )
-                time.sleep(self.config['slave_settings']['setting_sync'].get('update_delay', 0.05))
+                time.sleep(self.update_delay)
             except Exception as e:
                 self.error_counter += 1
                 self.logger.error(f"Ошибка добавления DNS FWD {name}->{forward_to}: {str(e)}")
@@ -942,7 +971,7 @@ class MikroTikSyncer:
                 items = resource.get(name=name, forward_to=forward_to)
                 if items:
                     resource.remove(id=items[0]['id'])
-                    time.sleep(self.config['slave_settings']['setting_sync'].get('update_delay', 0.05))
+                    time.sleep(self.update_delay)
             except Exception as e:
                 self.error_counter += 1
                 self.logger.error(f"Ошибка удаления DNS FWD {name}->{forward_to}: {str(e)}")

@@ -191,8 +191,23 @@ log_path.parent.mkdir(parents=True, exist_ok=True)
 
 def setup_logging(config):
     """Настройка логирования из конфига."""
-    log_level = config["dns_fwd"]["logging"].get("log_level", "INFO").upper()
-    numeric_level = getattr(logging, log_level, logging.INFO)
+    logging_section = config.get("dns_fwd", {}).get("logging")
+    if logging_section is None:
+        logging.getLogger().warning(
+            "Секция 'dns_fwd.logging' отсутствует в конфигурации! "
+            "Используется уровень INFO по умолчанию. "
+            "Проверьте configs/modules/base/dns_fwd.yaml и работу config_manager.get_config()."
+        )
+        log_level = "INFO"
+    else:
+        log_level = str(logging_section.get("log_level", "INFO")).upper()
+
+    numeric_level = getattr(logging, log_level, None)
+    if numeric_level is None:
+        logging.getLogger().warning(
+            f"Некорректный log_level='{log_level}', используется INFO"
+        )
+        numeric_level = logging.INFO
 
     root = logging.getLogger()
     for h in root.handlers[:]:
@@ -212,7 +227,11 @@ def setup_logging(config):
     root.addHandler(file_handler)
     root.addHandler(stream_handler)
 
-    return logging.getLogger(__name__)
+    module_logger = logging.getLogger(__name__)
+    module_logger.setLevel(numeric_level)
+
+    module_logger.debug(f"Логирование настроено: level={log_level} (numeric={numeric_level})")
+    return module_logger
 
 def load_failed_cache(config):
     """Загружает кэш неудачных резолвингов"""
@@ -1497,18 +1516,24 @@ def save_results(results, dns_servers, timeout, config, domain_records):
 # 5. Точка входа
 def main():
     try:
-        # Базовая настройка для get_config()
         logging.basicConfig(
             level=logging.INFO,
             format='%(asctime)s - %(levelname)s - %(message)s',
             datefmt='%Y-%m-%d %H:%M:%S',
-            handlers=[logging.StreamHandler()]
+            handlers=[logging.StreamHandler()],
+            force=True,
         )
 
         config, address_lists, domain_configs, domain_records = load_configs()
         global logger, failed_cache
 
         logger = setup_logging(config)
+
+        logger = logging.getLogger(__name__)
+        logger.setLevel(
+            getattr(logging, str(config["dns_fwd"]["logging"].get("log_level", "INFO")).upper(), logging.INFO)
+        )
+
         logger.info("\n===== Запуск dns_fwd.py - поиск доменов =====")
 
         # Проверка DNS-серверов
